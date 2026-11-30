@@ -49,6 +49,7 @@ The table below scores MappShark against the most popular .NET object-mapping li
    - [Name-Based Fallback](#2-name-based-fallback)
    - [Name Override Attributes](#3-name-override-attributes-mapfrom--mapto)
      - [Dot-Path Notation](#dot-path-notation-nested-property-access)
+   - [Ignoring Properties](#4-ignoring-properties-mapignore)
 5. [Records and Init-Only Properties](#records-and-init-only-properties)
 6. [Nested Objects](#nested-objects)
 7. [Collections](#collections)
@@ -330,6 +331,29 @@ The reflection fallback resolves the property chain at runtime, so dot-paths wor
 
 > **Available since v2.1.0**
 
+### 4. Ignoring Properties (`[MapIgnore]`)
+
+A property marked with `[MapIgnore]` never takes part in automatic mapping: it is **not written** when its type is the destination and **not read** when its type is the source, whatever the name matches, `[MapFrom]`, `[MapTo]` or `[MapIndex]` would otherwise do.
+
+```csharp
+public class UserEntity
+{
+    public string Email { get; set; } = string.Empty;
+
+    [MapIgnore] public bool IsAdmin { get; set; }                        // never set from a request DTO
+    [MapIgnore] public string PasswordHash { get; set; } = string.Empty; // never copied into a response DTO
+}
+
+var user = Mapper.Map<SignUpRequest, UserEntity>(request); // user.IsAdmin stays false
+var dto  = Mapper.Map<UserEntity, UserDto>(user);           // dto.PasswordHash is not populated
+```
+
+- **Over-posting protection:** name-based mapping copies every same-name property. When a request model is mapped onto an entity, mark the members clients must never set (roles, flags, audit fields, keys) with `[MapIgnore]`.
+- It also silences warning `MSP019` for a same-name property with an incompatible type.
+- On a positional record parameter, the constructor receives `default` for it.
+- An explicit mapping that contradicts it is build error `MSP021`: `[MapIndex]` on the same property, a `[MapFrom]` / `[MapTo]` (or dot-path segment) that references it, or a `ForMember` that targets it. A `ForMember` resolver can still **read** an ignored source property explicitly (e.g. `src => src.Id`), which is the way to map it in one direction only.
+- Applied by both the generated mappers and the reflection fallback, and excluded from projections.
+
 ---
 
 ## Records and Init-Only Properties
@@ -410,6 +434,8 @@ public sealed record RegisterUserResponseDto(
 var dto = Mapper.Map<UserEntity, RegisterUserResponseDto>(entity);
 // dto.VerificationRequired == false  ← set it afterward as needed
 ```
+
+Orphan and `[MapIgnore]` parameters are handled by the generated mapper itself (`VerificationRequired: default!`); they no longer push the pair to the reflection fallback. Properties declared in the record body (`{ get; init; }`) are assigned in an object initializer after the constructor call.
 
 > **Available since v1.0.0.** Orphan parameter fix in reflection fallback: **v1.0.2**.
 
@@ -734,6 +760,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
 | `MSP019` | Warning | A same-name property is not mapped because the types are incompatible (it keeps its default value) |
 | `MSP020` | Error | A `ForMember` override cannot be generated (captured variable, instance or private member, not chained to `CreateMap`, no setter…) |
+| `MSP021` | Error | A `[MapIgnore]` property is also mapped explicitly (`[MapIndex]`, `[MapFrom]`, `[MapTo]`, dot-path or `ForMember`) |
 
 ---
 

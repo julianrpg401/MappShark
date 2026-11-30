@@ -682,15 +682,21 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
     }
 
     /// <summary>
-    /// Public instance properties that take part in mapping: indexers are excluded, and when a derived type hides
-    /// a base property with <c>new</c>, only the most-derived declaration is returned (one entry per name, like
-    /// the source generator).
+    /// Public instance properties that take part in mapping: indexers and <see cref="MapIgnoreAttribute"/> properties
+    /// (on the property or its positional-record parameter) are excluded, and when a derived type hides a base
+    /// property with <c>new</c>, only the most-derived declaration is returned (one entry per name, like the
+    /// source generator).
     /// </summary>
     private static IEnumerable<PropertyInfo> GetMappableProperties(Type type)
         => type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
             .Where(property => property.GetIndexParameters().Length == 0)
             .GroupBy(property => property.Name, StringComparer.Ordinal)
-            .Select(group => group.OrderByDescending(property => InheritanceDepth(property.DeclaringType)).First());
+            .Select(group => group.OrderByDescending(property => InheritanceDepth(property.DeclaringType)).First())
+            .Where(property => !IsIgnored(type, property));
+
+    private static bool IsIgnored(Type owner, PropertyInfo property)
+        => property.GetCustomAttribute<MapIgnoreAttribute>(inherit: true) is not null
+           || GetPositionalParameterAttribute<MapIgnoreAttribute>(owner, property.Name) is not null;
 
     private static PropertyInfo? FindMappableProperty(Type type, string name)
         => GetMappableProperties(type).FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal));

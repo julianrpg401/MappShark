@@ -197,6 +197,17 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         isEnabledByDefault: true,
         description: "Name-based mapping only applies when the types are compatible. Incompatible same-name properties are skipped (left at their default value) and reported so the omission is not silent.");
 
+    private const string MapIgnoreAttributeMetadataName = "MappShark.MapIgnoreAttribute";
+
+    private static readonly DiagnosticDescriptor MapIgnoreConflictDescriptor = new(
+        id: "MSP021",
+        title: "[MapIgnore] conflicts with an explicit mapping",
+        messageFormat: "Property '{0}.{1}' has [MapIgnore] but {2}",
+        category: "MappShark",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true,
+        description: "A property marked with [MapIgnore] is never read or written by MappShark. Remove [MapIgnore] or the explicit mapping ([MapIndex], [MapFrom], [MapTo] or ForMember) that references it.");
+
     /// <summary>Origin label for same-name matches; compared by reference to tell them apart from explicit overrides.</summary>
     private static readonly string NameBasedOrigin = "Name-based mapping";
 
@@ -444,6 +455,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         MapPairContext pair,
         IPropertySymbol destinationProperty,
         string dotPath,
+        Func<IPropertySymbol, bool> isIgnored,
         Action<Diagnostic> report,
         out PropertyAssignment assignment)
     {
@@ -476,6 +488,17 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                     destinationProperty.Name,
                     dotPath,
                     segment));
+                return false;
+            }
+
+            if (isIgnored(property))
+            {
+                report(Diagnostic.Create(
+                    MapIgnoreConflictDescriptor,
+                    GetLocationOrFallback(property, pair.InvocationLocation),
+                    lookupType.ToDisplayString(),
+                    property.Name,
+                    $"is referenced by [MapFrom(\"{dotPath}\")] on '{pair.DestinationType.ToDisplayString()}.{destinationProperty.Name}'"));
                 return false;
             }
 
@@ -608,6 +631,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         var listTypeSymbol = compilation.GetTypeByMetadataName(ListTypeMetadataName);
         var mapFromAttributeSymbol = compilation.GetTypeByMetadataName(MapFromAttributeMetadataName);
         var mapToAttributeSymbol = compilation.GetTypeByMetadataName(MapToAttributeMetadataName);
+        var mapIgnoreAttributeSymbol = compilation.GetTypeByMetadataName(MapIgnoreAttributeMetadataName);
 
         var pairs = new Dictionary<TypePair, MapPairContext>(TypePairComparer.Instance);
         var pendingPairs = new Queue<MapPairContext>();
@@ -642,6 +666,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 listTypeSymbol,
                 mapFromAttributeSymbol,
                 mapToAttributeSymbol,
+                mapIgnoreAttributeSymbol,
                 pair,
                 context,
                 discoveredDependencies,
@@ -756,6 +781,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         INamedTypeSymbol? listTypeSymbol,
         INamedTypeSymbol? mapFromAttributeSymbol,
         INamedTypeSymbol? mapToAttributeSymbol,
+        INamedTypeSymbol? mapIgnoreAttributeSymbol,
         MapPairContext pair,
         SourceProductionContext context,
         HashSet<TypePair> discoveredDependencies,
@@ -765,6 +791,20 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         var hasErrors = false;
         Action<Diagnostic> report = context.ReportDiagnostic;
+
+        bool IsIgnored(IPropertySymbol property)
+            => mapIgnoreAttributeSymbol is not null && HasAttribute(property, mapIgnoreAttributeSymbol);
+
+        void ReportIgnoreConflict(IPropertySymbol property, ITypeSymbol owner, string reason)
+        {
+            report(Diagnostic.Create(
+                MapIgnoreConflictDescriptor,
+                GetLocationOrFallback(property, pair.InvocationLocation),
+                owner.ToDisplayString(),
+                property.Name,
+                reason));
+            hasErrors = true;
+        }
 
         var sourcePropertiesByIndex = CollectIndexedProperties(
             type: pair.SourceType,
@@ -787,6 +827,15 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             isDestination: true,
             context: context,
             hasErrors: ref hasErrors);
+
+        foreach (var (indexedProperties, owner) in new[] { (sourcePropertiesByIndex, pair.SourceType), (destinationPropertiesByIndex, pair.DestinationType) })
+        {
+            foreach (var entry in indexedProperties.Where(e => IsIgnored(e.Value.Property)).ToList())
+            {
+                ReportIgnoreConflict(entry.Value.Property, owner, "is also annotated with [MapIndex]");
+                indexedProperties.Remove(entry.Key);
+            }
+        }
 
         var assignments = new List<PropertyAssignment>();
 
@@ -856,6 +905,12 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             if (destProp is null)
                 continue;
 
+            if (IsIgnored(destProp))
+            {
+                ReportIgnoreConflict(destProp, pair.DestinationType, "is the target of a ForMember override");
+                continue;
+            }
+
             // Skip if already covered by [MapIndex].
             if (destinationMappedNames.Contains(destProp.Name))
                 continue;
@@ -891,7 +946,11 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 if (!TryGetStringAttributeArg(destProp, mapFromAttributeSymbol, out var sourceName))
                     continue;
 
-                if (destinationPropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, destProp)))
+                if (IsIgnored(destProp))
+                {
+                    ReportIgnoreConflict(destProp, pair.DestinationType, "is also annotated with [MapFrom]");
+                }
+                else if (destinationPropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, destProp)))
                 {
                     report(Diagnostic.Create(
                         MapFromIndexConflictDescriptor,
@@ -917,7 +976,11 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 if (!TryGetStringAttributeArg(srcProp, mapToAttributeSymbol, out var destName))
                     continue;
 
-                if (sourcePropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, srcProp)))
+                if (IsIgnored(srcProp))
+                {
+                    ReportIgnoreConflict(srcProp, pair.SourceType, "is also annotated with [MapTo]");
+                }
+                else if (sourcePropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, srcProp)))
                 {
                     report(Diagnostic.Create(
                         MapToIndexConflictDescriptor,
@@ -936,15 +999,32 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             }
         }
 
-        var sourceByName = GetAllProperties(pair.SourceType)
+        var readableSourceProperties = GetAllProperties(pair.SourceType)
             .Where(p => !p.IsStatic && p.GetMethod is not null && p.GetMethod.DeclaredAccessibility == Accessibility.Public
                         && !sourcePropertiesByIndex.Values.Any(sp => SymbolEqualityComparer.Default.Equals(sp.Property, p)))
-            .ToDictionary(p => p.Name, StringComparer.Ordinal);
+            .ToList();
+
+        // [MapIgnore] source properties never take part in name matching; they are kept aside only to
+        // report MSP021 when an explicit [MapFrom] references them.
+        var sourceByName = readableSourceProperties.Where(p => !IsIgnored(p)).ToDictionary(p => p.Name, StringComparer.Ordinal);
+        var ignoredSourceByName = readableSourceProperties.Where(IsIgnored).ToDictionary(p => p.Name, StringComparer.Ordinal);
 
         foreach (var destProperty in GetAllProperties(pair.DestinationType)
             .Where(p => !p.IsStatic && p.SetMethod is not null && p.SetMethod.DeclaredAccessibility == Accessibility.Public
                         && !destinationMappedNames.Contains(p.Name)))
         {
+            if (IsIgnored(destProperty))
+            {
+                // Never written. [MapFrom] on it was reported above; report a [MapTo] that targets it.
+                if (mapToOverrides.TryGetValue(destProperty.Name, out var ignoredTarget))
+                {
+                    ReportIgnoreConflict(destProperty, pair.DestinationType,
+                        $"is the target of [MapTo(\"{destProperty.Name}\")] on '{pair.SourceType.ToDisplayString()}.{ignoredTarget.Property.Name}'");
+                }
+
+                continue;
+            }
+
             IPropertySymbol? srcProperty;
             INamedTypeSymbol? mapToConverterType = null;
             string origin;
@@ -954,7 +1034,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 if (fromSourceName.Contains('.'))
                 {
                     // Dot-notation path (e.g. "Author.UserName"): null-safe navigation, type-checked.
-                    if (!TryBuildDotPathAssignment(compilation, pair, destProperty, fromSourceName, report, out var dotAssignment))
+                    if (!TryBuildDotPathAssignment(compilation, pair, destProperty, fromSourceName, IsIgnored, report, out var dotAssignment))
                     {
                         hasErrors = true;
                         continue;
@@ -966,6 +1046,13 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 }
 
                 // [MapFrom("X")] — explicit simple name override on destination property
+                if (ignoredSourceByName.TryGetValue(fromSourceName, out var ignoredSource))
+                {
+                    ReportIgnoreConflict(ignoredSource, pair.SourceType,
+                        $"is referenced by [MapFrom(\"{fromSourceName}\")] on '{pair.DestinationType.ToDisplayString()}.{destProperty.Name}'");
+                    continue;
+                }
+
                 if (!sourceByName.TryGetValue(fromSourceName, out srcProperty))
                 {
                     report(Diagnostic.Create(
@@ -1045,55 +1132,52 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         }
 
         var useObjectInitializer = assignments.Any(a => a.IsInitOnly);
-        // Positional records: init-only properties but no parameterless constructor.
-        // Object initializer syntax requires new(), so skip generated code and let the reflection fallback handle them.
-        if (useObjectInitializer && !CanConstructDestinationType(pair.DestinationType))
+
+        // Positional records have no public parameterless constructor: emit `new T(Param: value, ...)`,
+        // followed by an object initializer for mapped properties that are not constructor parameters.
+        if (!CanConstructDestinationType(pair.DestinationType))
         {
-            if (pair.DestinationType is not INamedTypeSymbol positionalRecordType)
+            if (pair.DestinationType is not INamedTypeSymbol positionalRecordType
+                || GetPositionalRecordPrimaryConstructor(positionalRecordType) is not { } primaryCtor)
             {
+                // Other constructor-only types are left to the reflection fallback, which picks a constructor at runtime.
                 generatedPair = null!;
                 return false;
             }
 
-            var primaryCtor = GetPositionalRecordPrimaryConstructor(positionalRecordType);
-            if (primaryCtor is null)
-            {
-                generatedPair = null!;
-                return false;
-            }
-
-            // Re-order assignments to match constructor parameter order.
             // [MapFrom]/[MapTo]/name attributes are on the synthesized properties (C# forwards
             // property-targeted attributes from positional parameters to the generated property),
-            // so the existing assignment resolution is already correct.
+            // so the existing assignment resolution is already correct; only the order changes.
             var byDestName = assignments.ToDictionary(a => a.DestinationPropertyName, StringComparer.OrdinalIgnoreCase);
-            var ctorAssignments = new List<PropertyAssignment>(primaryCtor.Parameters.Length);
+            var ctorAssignments = new List<PropertyAssignment>(primaryCtor.Parameters.Length + byDestName.Count);
             foreach (var param in primaryCtor.Parameters)
             {
-                if (!byDestName.TryGetValue(param.Name, out var ctorAssignment))
+                if (byDestName.TryGetValue(param.Name, out var ctorAssignment))
                 {
-                    // Unresolved constructor parameter — cannot generate code; reflection fallback will handle it.
-                    generatedPair = null!;
-                    return false;
+                    ctorAssignments.Add(new PropertyAssignment(param.Name, ctorAssignment.ValueExpression, ctorAssignment.IsInitOnly));
+                    byDestName.Remove(param.Name);
                 }
-
-                ctorAssignments.Add(ctorAssignment);
-                byDestName.Remove(param.Name);
+                else
+                {
+                    // Orphan or [MapIgnore] parameter: CLR default, the same value the reflection fallback passes.
+                    ctorAssignments.Add(new PropertyAssignment(param.Name, "default!"));
+                }
             }
 
-            // Any remaining assignments are non-positional init properties; append them after constructor params
-            // (they will be emitted via SetValue semantics in the generated code).
-            foreach (var remaining in byDestName.Values)
-            {
-                ctorAssignments.Add(remaining);
-            }
+            var constructorArgumentCount = ctorAssignments.Count;
+
+            // Remaining assignments are properties declared outside the parameter list (`{ get; init; }`).
+            ctorAssignments.AddRange(byDestName.Values);
 
             generatedPair = new GeneratedPair(
                 key: pair.SourceType.ToDisplayString(FullyQualifiedTypeFormat) + "->" + pair.DestinationType.ToDisplayString(FullyQualifiedTypeFormat),
                 sourceTypeName: pair.SourceType.ToDisplayString(FullyQualifiedTypeFormat),
                 destinationTypeName: pair.DestinationType.ToDisplayString(FullyQualifiedTypeFormat),
                 assignments: ctorAssignments,
-                useConstructorCall: true);
+                useConstructorCall: true)
+            {
+                ConstructorArgumentCount = constructorArgumentCount,
+            };
 
             // Projections are not generated for positional records.
             generatedPair.ProjectionAssignments = null;
@@ -1827,6 +1911,20 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         return null;
     }
 
+    /// <summary>
+    /// True when <paramref name="property"/> — or, for a positional record, its primary-constructor parameter —
+    /// carries <paramref name="attributeSymbol"/>.
+    /// </summary>
+    private static bool HasAttribute(IPropertySymbol property, INamedTypeSymbol attributeSymbol)
+    {
+        if (property.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, attributeSymbol)))
+            return true;
+
+        var parameter = GetCorrespondingConstructorParameter(property);
+        return parameter is not null
+            && parameter.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, attributeSymbol));
+    }
+
     private static bool TryGetStringAttributeArg(IPropertySymbol property, INamedTypeSymbol attributeSymbol, out string value)
     {
         // Check property attributes first (handles [property: MapFrom/To("X")] and regular property usage)
@@ -2383,35 +2481,55 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             {
                 // Constructor-call syntax for positional records (no parameterless constructor).
                 // Assignments are ordered to match the constructor parameter positions.
-                builder.Append("            return new ");
-                builder.Append(pair.DestinationTypeName);
-                builder.AppendLine("(");
-
-                for (var assignIdx = 0; assignIdx < pair.Assignments.Count; assignIdx++)
+                string ResolveCalls(string valueExpression)
                 {
-                    var assignment = pair.Assignments[assignIdx];
-                    builder.Append("                ");
-                    builder.Append(EscapeIdentifier(assignment.DestinationPropertyName));
-                    builder.Append(": ");
-                    var valueExprCtor = assignment.ValueExpression;
                     foreach (var kv in directCallMap)
-                        valueExprCtor = valueExprCtor.Replace(kv.Key, kv.Value);
+                        valueExpression = valueExpression.Replace(kv.Key, kv.Value);
                     foreach (var kv in directCallMap)
                     {
                         var methodRef = kv.Value.Substring(0, kv.Value.Length - 1);
-                        valueExprCtor = valueExprCtor.Replace("static item => " + methodRef + "(item)", methodRef);
+                        valueExpression = valueExpression.Replace("static item => " + methodRef + "(item)", methodRef);
                     }
-                    builder.Append(valueExprCtor);
-                    if (assignIdx < pair.Assignments.Count - 1)
-                    {
-                        builder.AppendLine(",");
-                    }
-                    else
-                    {
-                        builder.AppendLine(");");
-                    }
+
+                    return valueExpression;
                 }
 
+                builder.Append("            return new ");
+                builder.Append(pair.DestinationTypeName);
+                builder.Append("(");
+
+                var argumentCount = pair.ConstructorArgumentCount;
+                for (var assignIdx = 0; assignIdx < argumentCount; assignIdx++)
+                {
+                    var assignment = pair.Assignments[assignIdx];
+                    builder.AppendLine(assignIdx == 0 ? string.Empty : ",");
+                    builder.Append("                ");
+                    builder.Append(EscapeIdentifier(assignment.DestinationPropertyName));
+                    builder.Append(": ");
+                    builder.Append(ResolveCalls(assignment.ValueExpression));
+                }
+
+                builder.Append(")");
+
+                if (pair.Assignments.Count > argumentCount)
+                {
+                    // Properties declared outside the positional parameter list.
+                    builder.AppendLine();
+                    builder.AppendLine("            {");
+                    for (var assignIdx = argumentCount; assignIdx < pair.Assignments.Count; assignIdx++)
+                    {
+                        var assignment = pair.Assignments[assignIdx];
+                        builder.Append("                ");
+                        builder.Append(EscapeIdentifier(assignment.DestinationPropertyName));
+                        builder.Append(" = ");
+                        builder.Append(ResolveCalls(assignment.ValueExpression));
+                        builder.AppendLine(",");
+                    }
+
+                    builder.Append("            }");
+                }
+
+                builder.AppendLine(";");
                 builder.AppendLine("        }");
             }
             else
@@ -2770,6 +2888,18 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         /// <summary>True when the destination is a positional record (no parameterless constructor). The generated method uses named constructor arguments.</summary>
         public bool UseConstructorCall { get; }
+
+        /// <summary>
+        /// With <see cref="UseConstructorCall"/>: the first N assignments are constructor arguments, the rest go in an
+        /// object initializer after the constructor call.
+        /// </summary>
+        public int ConstructorArgumentCount { get; set; }
+
+        /// <summary>
+        /// True when this pair can reach itself through nested mappings (e.g. <c>Node.Parent : Node</c>); its
+        /// generated mapper is wrapped in a depth guard so a cyclic object graph throws instead of overflowing the stack.
+        /// </summary>
+        public bool IsRecursive { get; set; }
 
         /// <summary>Projection assignments (excludes converter properties). Null means projection not generated.</summary>
         public IReadOnlyList<ProjectionAssignment>? ProjectionAssignments { get; set; }
