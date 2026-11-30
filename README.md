@@ -1,8 +1,8 @@
 # MappShark
 
-> **Zero-overhead object mapping for .NET — powered by a Roslyn source generator.**
+> **Compile-time object mapping for .NET — powered by a Roslyn source generator.**
 
-MappShark generates plain C# mapping code at **compile time**. There is no reflection on the hot path, no warm-up cost, and no runtime configuration exceptions — mapping errors become **build errors**.
+MappShark generates plain C# mapping code at **compile time**. Generated mappers use no reflection and need no warm-up, they run close to hand-written code (see [Performance](#performance)), and configuration mistakes are reported as **build errors** instead of runtime exceptions.
 
 [![CI](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/MappShark.svg)](https://www.nuget.org/packages/MappShark)
