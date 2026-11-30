@@ -2654,15 +2654,6 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             }
         }
 
-        // Build direct-call map for projections (ProjectKnown<A,B>( → ProjectPair_N()
-        // We'll inline the member-init expressions directly into projection methods
-        var projectionDirectCallMap = new Dictionary<string, string>(pairs.Count);
-        foreach (var pair in pairs)
-        {
-            if (pair.ProjectionAssignments is not null)
-                projectionDirectCallMap[$"ProjectKnown<{pair.SourceTypeName}, {pair.DestinationTypeName}>("] = "Inline_" + pair.MethodName + "(";
-        }
-
         // Build a map for recursive inlining: "ProjectKnown<A,B>(expr)" → "new B { X = expr.X, ... }"
         // keyed by "ProjectKnown<A,B>("
         var projInlineBuilders = new Dictionary<string, (string DestTypeName, IReadOnlyList<ProjectionAssignment> Assignments)>();

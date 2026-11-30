@@ -277,7 +277,6 @@ public static class QuickBenchmarks
 
         double PerfScore(double ns)    => Math.Min(100, Math.Round(100.0 * bestNs / ns));
         double MemScore(long b)        => b == 0 ? 100 : Math.Min(100, Math.Round(100.0 * bestB / b));
-        double SetupScore(double ms)   => Math.Round(100.0 / (1.0 + ms / 5.0));  // 5 ms half-life
 
         // Qualitative scores (unchanged from README – design-time characteristics)
         // compile-time safety, AOT, config simplicity, name-based, converters, projections, records
