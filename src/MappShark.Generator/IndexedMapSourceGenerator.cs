@@ -428,40 +428,153 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
     }
 
     /// <summary>
-    /// Resolves each segment of a dot-notation path (e.g. "Author.Address.City") against the
-    /// source type, building the verbatim expression "source.Author.Address.City".
-    /// Returns false and populates <paramref name="failedSegment"/> with the first unresolvable
-    /// segment (e.g. "Address") if any segment is missing.
+    /// Builds the assignment for a <c>[MapFrom("A.B.C")]</c> dot-path.
+    /// <list type="bullet">
+    /// <item>Mapper: null-conditional navigation (<c>source.A?.B?.C</c>) wherever a receiver can be null, so a null
+    /// intermediate yields <c>null</c> (or <c>default</c> for value-type destinations) — the same behaviour as the
+    /// reflection fallback.</item>
+    /// <item>Projection: plain member access (expression trees do not support <c>?.</c>); LINQ providers such as EF Core
+    /// propagate nulls themselves. Value types reached through nullable receivers are cast to <c>T?</c> so the
+    /// provider can materialize a missing row.</item>
+    /// </list>
+    /// Reports MSP017 for an unknown segment and MSP004 when the final type cannot be assigned to the destination.
     /// </summary>
-    private static bool TryResolveDotPath(
+    private static bool TryBuildDotPathAssignment(
+        Compilation compilation,
+        MapPairContext pair,
+        IPropertySymbol destinationProperty,
         string dotPath,
-        ITypeSymbol sourceType,
-        out string resolvedExpression,
-        out string failedSegment)
+        Action<Diagnostic> report,
+        out PropertyAssignment assignment)
     {
-        var segments = dotPath.Split('.');
-        var currentType = sourceType;
-        var sb = new System.Text.StringBuilder("source");
-        foreach (var seg in segments)
+        assignment = default;
+
+        var mapperPath = new StringBuilder("source");
+        var projectionPath = new StringBuilder("source");
+        var currentType = pair.SourceType;
+        var lifted = false;
+        var isFirstSegment = true;
+
+        foreach (var segment in dotPath.Split('.'))
         {
-            var prop = GetAllProperties(currentType)
+            var receiverIsNullableValueType = TryGetNullableUnderlyingType(currentType, out var underlyingReceiverType);
+            var lookupType = receiverIsNullableValueType ? underlyingReceiverType : currentType;
+
+            var property = GetAllProperties(lookupType)
                 .FirstOrDefault(p =>
                     !p.IsStatic
+                    && !p.IsIndexer
                     && p.GetMethod is not null
                     && p.GetMethod.DeclaredAccessibility == Accessibility.Public
-                    && string.Equals(p.Name, seg, StringComparison.Ordinal));
-            if (prop is null)
+                    && string.Equals(p.Name, segment, StringComparison.Ordinal));
+
+            if (property is null)
             {
-                resolvedExpression = string.Empty;
-                failedSegment = seg;
+                report(Diagnostic.Create(
+                    MapFromDotPathNotFoundDescriptor,
+                    GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
+                    destinationProperty.Name,
+                    dotPath,
+                    segment));
                 return false;
             }
-            sb.Append('.').Append(EscapeIdentifier(seg));
-            currentType = prop.Type;
+
+            // The root receiver is the mapper's `source` parameter, which is never null.
+            var receiverCanBeNull = !isFirstSegment && CanBeNull(currentType);
+            var name = EscapeIdentifier(segment);
+
+            mapperPath.Append(receiverCanBeNull ? "?." : ".").Append(name);
+            projectionPath
+                .Append(receiverIsNullableValueType && !isFirstSegment ? ".Value." : receiverCanBeNull ? "!." : ".")
+                .Append(name);
+
+            lifted |= receiverCanBeNull;
+            currentType = property.Type;
+            isFirstSegment = false;
         }
-        resolvedExpression = sb.ToString();
-        failedSegment = string.Empty;
+
+        var finalType = currentType;
+        var destinationType = destinationProperty.Type;
+        string mapperValue;
+        string projectionValue;
+
+        if (lifted && finalType.IsValueType && !TryGetNullableUnderlyingType(finalType, out _))
+        {
+            // `source.A?.Age` has type int? even though Age is int.
+            var liftedType = compilation.GetSpecialType(SpecialType.System_Nullable_T).Construct(finalType);
+            var liftedTypeName = liftedType.ToDisplayString(FullyQualifiedTypeFormat);
+
+            if (IsImplicitConversion(compilation, liftedType, destinationType))
+            {
+                mapperValue = mapperPath.ToString();
+                projectionValue = "(" + liftedTypeName + ")" + projectionPath;
+            }
+            else if (IsImplicitConversion(compilation, finalType, destinationType))
+            {
+                mapperValue = "(" + mapperPath + ").GetValueOrDefault()";
+                projectionValue = "((" + liftedTypeName + ")" + projectionPath + " ?? default(" + finalType.ToDisplayString(FullyQualifiedTypeFormat) + "))";
+            }
+            else
+            {
+                return ReportIncompatible();
+            }
+        }
+        else if (IsImplicitConversion(compilation, finalType, destinationType))
+        {
+            // Null-forgiving: a null intermediate deliberately produces null, as in the reflection fallback.
+            mapperValue = mapperPath + (lifted && finalType.IsReferenceType ? "!" : string.Empty);
+            projectionValue = projectionPath.ToString();
+        }
+        else if (IsNullableUnwrap(compilation, finalType, destinationType))
+        {
+            TryGetNullableUnderlyingType(finalType, out var underlyingFinalType);
+            mapperValue = "(" + mapperPath + ").GetValueOrDefault()";
+            projectionValue = "(" + projectionPath + " ?? default(" + underlyingFinalType.ToDisplayString(FullyQualifiedTypeFormat) + "))";
+        }
+        else
+        {
+            return ReportIncompatible();
+        }
+
+        assignment = new PropertyAssignment(
+            destinationProperty.Name,
+            mapperValue,
+            destinationProperty.SetMethod?.IsInitOnly == true,
+            projectionExpression: projectionValue);
         return true;
+
+        bool ReportIncompatible()
+        {
+            report(Diagnostic.Create(
+                IncompatibleTypeDescriptor,
+                GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
+                "[MapFrom(\"" + dotPath + "\")]",
+                pair.SourceType.ToDisplayString(),
+                dotPath,
+                finalType.ToDisplayString(),
+                pair.DestinationType.ToDisplayString(),
+                destinationProperty.Name,
+                destinationType.ToDisplayString()));
+            return false;
+        }
+    }
+
+    private static bool IsImplicitConversion(Compilation compilation, ITypeSymbol source, ITypeSymbol destination)
+    {
+        var conversion = compilation.ClassifyConversion(source, destination);
+        return conversion.Exists && conversion.IsImplicit;
+    }
+
+    private static bool TryGetNullableUnderlyingType(ITypeSymbol type, out ITypeSymbol underlyingType)
+    {
+        if (type is INamedTypeSymbol named && named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            underlyingType = named.TypeArguments[0];
+            return true;
+        }
+
+        underlyingType = type;
+        return false;
     }
 
     private static void Execute(Compilation compilation, ImmutableArray<MapInvocationInfo> invocations, SourceProductionContext context)
@@ -840,21 +953,14 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             {
                 if (fromSourceName.Contains('.'))
                 {
-                    // Dot-notation path (e.g. "Author.UserName") — validate each segment and emit verbatim expression
-                    if (!TryResolveDotPath(fromSourceName, pair.SourceType, out var dotExpr, out var failedSegment))
+                    // Dot-notation path (e.g. "Author.UserName"): null-safe navigation, type-checked.
+                    if (!TryBuildDotPathAssignment(compilation, pair, destProperty, fromSourceName, report, out var dotAssignment))
                     {
-                        report(Diagnostic.Create(
-                            MapFromDotPathNotFoundDescriptor,
-                            GetLocationOrFallback(destProperty, pair.InvocationLocation),
-                            destProperty.Name,
-                            fromSourceName,
-                            failedSegment));
                         hasErrors = true;
                         continue;
                     }
 
-                    var isInitOnlyDot = destProperty.SetMethod?.IsInitOnly == true;
-                    assignments.Add(new PropertyAssignment(destProperty.Name, dotExpr, isInitOnlyDot, excludeFromProjection: true));
+                    assignments.Add(dotAssignment);
                     destinationMappedNames.Add(destProperty.Name);
                     continue;
                 }
@@ -1246,7 +1352,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 return false;
             }
 
-            expression = $"MapDictionary<{srcKeyFqn}, {srcValFqn}, {dstValFqn}>({sourceAccess}, {valueProjection})";
+            expression = $"MapDictionary<{srcKeyFqn}, {srcValFqn}, {dstValFqn}>({sourceAccess}, {valueProjection})!";
             return true;
         }
 
@@ -1278,7 +1384,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (destinationProperty.Type is IArrayTypeSymbol)
         {
-            expression = $"MapCollectionToArray<{sourceElementType.ToDisplayString(FullyQualifiedTypeFormat)}, {destinationElementType.ToDisplayString(FullyQualifiedTypeFormat)}>({sourceAccess}, static item => {projection})";
+            expression = $"MapCollectionToArray<{sourceElementType.ToDisplayString(FullyQualifiedTypeFormat)}, {destinationElementType.ToDisplayString(FullyQualifiedTypeFormat)}>({sourceAccess}, static item => {projection})!";
             return true;
         }
 
@@ -1293,7 +1399,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 var destIsConcreteList = destinationProperty.Type is INamedTypeSymbol dstNamed
                     && SymbolEqualityComparer.Default.Equals(dstNamed.OriginalDefinition, listTypeSymbol);
                 var listHelperName = srcIsConcreteList && destIsConcreteList ? "MapListToList" : "MapCollectionToList";
-                expression = $"{listHelperName}<{sourceElementType.ToDisplayString(FullyQualifiedTypeFormat)}, {destinationElementType.ToDisplayString(FullyQualifiedTypeFormat)}>({sourceAccess}, static item => {projection})";
+                expression = $"{listHelperName}<{sourceElementType.ToDisplayString(FullyQualifiedTypeFormat)}, {destinationElementType.ToDisplayString(FullyQualifiedTypeFormat)}>({sourceAccess}, static item => {projection})!";
                 // For List<T>-to-List<D> with a nested-type element, record inline loop data so emission
                 // can generate a direct for-loop instead of a delegate-based helper call.
                 if (srcIsConcreteList && destIsConcreteList && srcElemFqnForInline is not null)

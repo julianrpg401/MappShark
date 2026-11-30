@@ -293,17 +293,24 @@ var dto = Mapper.Map<PostEntity, PostDto>(entity);
 // dto.AuthorEmail    == entity.Author.Contact.Email
 ```
 
-The source generator emits the path verbatim into the produced code:
+The source generator emits a null-safe property chain into the produced code:
 
 ```csharp
-private static PostDto MapPair_0(PostEntity source) =>
-    new PostDto
-    {
-        Id             = source.Id,
-        AuthorUserName = source.Author.UserName,
-        AuthorEmail    = source.Author.Contact.Email,
-    };
+private static PostDto MapPair_0(PostEntity source)
+{
+    var destination = new PostDto();
+    destination.Id             = source.Id;
+    destination.AuthorUserName = source.Author?.UserName!;
+    destination.AuthorEmail    = source.Author?.Contact?.Email!;
+    return destination;
+}
 ```
+
+**Null handling:** if any intermediate object is `null`, the destination receives `null`, or `default` for a non-nullable value type (`[MapFrom("Author.Age")] int AuthorAge` becomes `0`). The reflection fallback behaves the same way.
+
+**Types:** the final value must be assignable to the destination property, or be `T?` for a `T` destination. Anything else (including nested objects or collections at the end of the path) is build error `MSP004`; use `ForMember` for those.
+
+**Projections:** dot-paths are included in `Mapper.Projection` as plain member access (`source.Author.UserName`), which EF Core translates to a join. Value types reached through a nullable navigation are cast to `T?`, so a missing related row maps to `null` / `default` instead of failing to materialize.
 
 Dot-paths also work on **positional record parameters**:
 

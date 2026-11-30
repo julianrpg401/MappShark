@@ -58,6 +58,35 @@ public sealed class TicketMappingProfile : MappSharkProfile
     }
 }
 
+public sealed class BlogContact
+{
+    public string Email { get; set; } = string.Empty;
+    public int? Floor { get; set; }
+}
+
+public sealed class BlogAuthor
+{
+    public string Name { get; set; } = string.Empty;
+    public int Age { get; set; }
+    public BlogContact? Contact { get; set; }
+}
+
+public sealed class BlogPost
+{
+    public int Id { get; set; }
+    public BlogAuthor? Author { get; set; }
+}
+
+public sealed class BlogPostDto
+{
+    public int Id { get; set; }
+    [MapFrom("Author.Name")] public string? AuthorName { get; set; }
+    [MapFrom("Author.Age")] public int AuthorAge { get; set; } = -1;
+    [MapFrom("Author.Age")] public int? AuthorAgeOrNull { get; set; } = -1;
+    [MapFrom("Author.Contact.Email")] public string? Email { get; set; }
+    [MapFrom("Author.Contact.Floor")] public int Floor { get; set; } = -1;
+}
+
 /// <summary>
 /// Regression tests for block 2: generator entry points, name-based mismatches, ForMember,
 /// dot-path null safety and the reflection fallback.
@@ -246,4 +275,86 @@ namespace App.Profiles
         // The pair is not generated with a missing or uncompilable member; no CS errors leak from generated code.
         Assert.DoesNotContain(result.OutputErrors, d => d.Location.SourceTree?.FilePath.EndsWith(".g.cs", StringComparison.Ordinal) == true);
     }
+
+    // ── 9. Dot-path ─────────────────────────────────────────────────────────────────────────
+
+    private sealed class PrivateBlogPost
+    {
+        public BlogAuthor? Author { get; set; }
+    }
+
+    private sealed class PrivateBlogPostDto
+    {
+        [MapFrom("Author.Age")] public int AuthorAge { get; set; } = -1;
+        [MapFrom("Author.Contact.Email")] public string? Email { get; set; } = "unset";
+    }
+
+    [Fact]
+    public void DotPath_NullIntermediate_GeneratedMapperYieldsNullOrDefault()
+    {
+        var dto = Mapper.Map<BlogPost, BlogPostDto>(new BlogPost { Id = 1, Author = null });
+
+        Assert.True(MapperRegistry.TryGetMapper<BlogPost, BlogPostDto>(out _));
+        Assert.Equal(1, dto.Id);
+        Assert.Null(dto.AuthorName);
+        Assert.Equal(0, dto.AuthorAge);
+        Assert.Null(dto.AuthorAgeOrNull);
+        Assert.Null(dto.Email);
+        Assert.Equal(0, dto.Floor);
+    }
+
+    [Fact]
+    public void DotPath_FullGraph_GeneratedMapperNavigatesAllLevels()
+    {
+        var dto = Mapper.Map<BlogPost, BlogPostDto>(NewBlogPost());
+
+        Assert.Equal("ana", dto.AuthorName);
+        Assert.Equal(30, dto.AuthorAge);
+        Assert.Equal(30, dto.AuthorAgeOrNull);
+        Assert.Equal("ana@x.com", dto.Email);
+        Assert.Equal(4, dto.Floor);
+    }
+
+    [Fact]
+    public void DotPath_IsIncludedInProjections()
+    {
+        var dto = new[] { NewBlogPost() }.AsQueryable().Select(Mapper.Projection<BlogPost, BlogPostDto>()).Single();
+
+        Assert.Equal("ana", dto.AuthorName);
+        Assert.Equal(30, dto.AuthorAge);
+        Assert.Equal(30, dto.AuthorAgeOrNull);
+        Assert.Equal("ana@x.com", dto.Email);
+        Assert.Equal(4, dto.Floor);
+    }
+
+    [Fact]
+    public void DotPath_NullIntermediate_ReflectionFallbackYieldsNullOrDefault()
+    {
+        var dto = Mapper.Map<PrivateBlogPost, PrivateBlogPostDto>(new PrivateBlogPost { Author = null });
+
+        Assert.Equal(0, dto.AuthorAge);
+        Assert.Null(dto.Email);
+    }
+
+    [Fact]
+    public void DotPath_IncompatibleFinalType_ReportsMsp004InsteadOfUncompilableCode()
+    {
+        var result = GeneratorHarness.Run(@"
+using MappShark;
+public sealed class Author { public string Name { get; set; } = """"; }
+public sealed class SourceModel { public Author? Author { get; set; } }
+public sealed class DestinationModel { [MapFrom(""Author.Name"")] public int AuthorName { get; set; } }
+public static class Usage { public static DestinationModel Map(SourceModel s) => Mapper.Map<SourceModel, DestinationModel>(s); }
+");
+
+        var error = Assert.Single(result.Errors("MSP004"));
+        Assert.StartsWith("[MapFrom(\"Author.Name\")]", error.GetMessage());
+        Assert.DoesNotContain(result.OutputErrors, d => d.Location.SourceTree?.FilePath.EndsWith(".g.cs", StringComparison.Ordinal) == true);
+    }
+
+    private static BlogPost NewBlogPost() => new()
+    {
+        Id = 1,
+        Author = new BlogAuthor { Name = "ana", Age = 30, Contact = new BlogContact { Email = "ana@x.com", Floor = 4 } },
+    };
 }
