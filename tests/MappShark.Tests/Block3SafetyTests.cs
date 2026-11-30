@@ -43,6 +43,42 @@ public sealed class AccountWithNickname
     public string Nickname { get; set; } = string.Empty;
 }
 
+public sealed class ShopCustomer
+{
+    public string Name { get; set; } = string.Empty;
+    public List<ShopOrder> Orders { get; set; } = new();
+}
+
+public sealed class ShopOrder
+{
+    public int Number { get; set; }
+    public ShopCustomer? Customer { get; set; }
+}
+
+public sealed class ShopCustomerDto
+{
+    public string Name { get; set; } = string.Empty;
+    public List<ShopOrderDto> Orders { get; set; } = new();
+}
+
+public sealed class ShopOrderDto
+{
+    public int Number { get; set; }
+    public ShopCustomerDto? Customer { get; set; }
+}
+
+public sealed class ChainLink
+{
+    public int Value { get; set; }
+    public ChainLink? Next { get; set; }
+}
+
+public sealed class ChainLinkDto
+{
+    public int Value { get; set; }
+    public ChainLinkDto? Next { get; set; }
+}
+
 /// <summary>Regression tests for block 3: [MapIgnore], cycle protection and profile registry safety.</summary>
 public sealed class Block3SafetyTests
 {
@@ -170,5 +206,95 @@ public sealed class P : MappSharkProfile
 
         var error = Assert.Single(result.Errors("MSP021"));
         Assert.Contains("is the target of a ForMember override", error.GetMessage());
+    }
+
+    // ── Cycle protection ─────────────────────────────────────────────────────────────────────
+    // Tests that change Mapper.MaxDepth live in this class only, so they never run concurrently.
+
+    [Fact]
+    public void CyclicObjectGraph_GeneratedMapper_ThrowsInsteadOfStackOverflow()
+    {
+        var customer = new ShopCustomer { Name = "ana" };
+        var order = new ShopOrder { Number = 1, Customer = customer };
+        customer.Orders.Add(order); // back-reference: order → customer → orders → order → …
+
+        var exception = Assert.Throws<InvalidOperationException>(() => Mapper.Map<ShopOrder, ShopOrderDto>(order));
+        Assert.Contains("cycle", exception.Message);
+        Assert.Contains("MaxDepth", exception.Message);
+
+        // The depth counter is fully unwound: an acyclic graph of the same types still maps.
+        var acyclic = Mapper.Map<ShopOrder, ShopOrderDto>(new ShopOrder { Number = 2, Customer = new ShopCustomer { Name = "bo" } });
+        Assert.Equal("bo", acyclic.Customer!.Name);
+    }
+
+    [Fact]
+    public void DeepAcyclicGraph_IsLimitedByMaxDepth_WhichIsConfigurable()
+    {
+        var head = new ChainLink { Value = 0 };
+        var tail = head;
+        for (var i = 1; i < 100; i++)
+        {
+            tail.Next = new ChainLink { Value = i };
+            tail = tail.Next;
+        }
+
+        Assert.Equal(64, Mapper.MaxDepth);
+        Assert.Throws<InvalidOperationException>(() => Mapper.Map<ChainLink, ChainLinkDto>(head));
+
+        Mapper.MaxDepth = 200;
+        try
+        {
+            var dto = Mapper.Map<ChainLink, ChainLinkDto>(head);
+            var count = 0;
+            for (var link = dto; link is not null; link = link.Next)
+                count++;
+            Assert.Equal(100, count);
+        }
+        finally
+        {
+            Mapper.MaxDepth = 64;
+        }
+    }
+
+    [Fact]
+    public void MaxDepth_RejectsValuesBelowOne()
+        => Assert.Throws<ArgumentOutOfRangeException>(() => Mapper.MaxDepth = 0);
+
+    private sealed class PrivateNode
+    {
+        public PrivateNode? Self { get; set; }
+    }
+
+    private sealed class PrivateNodeDto
+    {
+        public PrivateNodeDto? Self { get; set; }
+    }
+
+    [Fact]
+    public void CyclicObjectGraph_ReflectionFallback_ThrowsInsteadOfStackOverflow()
+    {
+        var node = new PrivateNode();
+        node.Self = node;
+
+        Assert.Throws<InvalidOperationException>(() => Mapper.Map<PrivateNode, PrivateNodeDto>(node));
+    }
+
+    [Fact]
+    public void DepthGuard_IsOnlyEmittedForRecursivePairs()
+    {
+        var result = GeneratorHarness.Run(@"
+using System.Collections.Generic;
+using MappShark;
+public sealed class Line { public int Qty { get; set; } }
+public sealed class LineDto { public int Qty { get; set; } }
+public sealed class Category { public string Name { get; set; } = """"; public Category? Parent { get; set; } public List<Line> Lines { get; set; } = new(); }
+public sealed class CategoryDto { public string Name { get; set; } = """"; public CategoryDto? Parent { get; set; } public List<LineDto> Lines { get; set; } = new(); }
+public static class Usage { public static CategoryDto Map(Category s) => Mapper.Map<Category, CategoryDto>(s); }
+");
+
+        Assert.Empty(result.OutputErrors);
+        Assert.Contains("ThrowMaxDepthExceeded(typeof(global::Category), typeof(global::CategoryDto))", result.GeneratedSource);
+        Assert.DoesNotContain("typeof(global::Line)", result.GeneratedSource);
+        Assert.Single(result.GeneratedSource.Split(new[] { "MappingDepth.TryEnter()" }, StringSplitOptions.None).Skip(1));
     }
 }

@@ -466,6 +466,24 @@ var dto = Mapper.Map<OrderEntity, OrderDto>(order);
 
 The generator discovers `CustomerEntity → CustomerDto` and `OrderLineEntity → OrderLineDto` automatically and generates optimized code for each pair.
 
+### Recursive types and cyclic graphs
+
+Self-referencing and mutually-referencing types (`Category.Parent`, `Order.Customer.Orders`) are mapped recursively. MappShark does **not** track object identity, so an object graph that contains a **cycle** (an order whose customer lists that same order) would recurse forever. Instead of ending the process with a `StackOverflowException`, recursion is limited by `Mapper.MaxDepth` (default **64**) and exceeding it throws a catchable `InvalidOperationException`:
+
+```csharp
+// Break the cycle in the model you map to (or from):
+public class CustomerDto
+{
+    public string Name { get; set; } = string.Empty;
+    [MapIgnore] public List<OrderDto> Orders { get; set; } = new(); // back-reference not mapped
+}
+
+// Or allow legitimately deep (acyclic) graphs:
+Mapper.MaxDepth = 256;
+```
+
+The guard is only emitted for type pairs that can reach themselves through nested mappings; models without recursion pay no runtime cost. The reflection fallback applies the same limit.
+
 > **Available since v1.0.0**
 
 ---
@@ -713,7 +731,7 @@ Expression trees cannot be recursive, so self-referencing (`Category.Parent : Ca
 //   dto.Parent.Parent → null (recursion truncated)
 ```
 
-`Mapper.Map` is not affected and follows the whole object graph. Object graphs that contain **cycles** (e.g. `order.Customer.Orders` pointing back to `order`) are not supported yet.
+`Mapper.Map` is not affected and follows the whole object graph (see [Recursive types and cyclic graphs](#recursive-types-and-cyclic-graphs)).
 
 > **Available since v1.0.0**
 
@@ -772,6 +790,8 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `Mapper.MapMany<TSource, TDest>(source)` | Maps a collection to `List<TDest>`. |
 | `Mapper.BothWays<TSource, TDest>(source)` | Maps forward and registers the reverse pair for code generation. |
 | `Mapper.Projection<TSource, TDest>()` | Returns a compile-time-generated expression for `IQueryable.Select()`. |
+| `Mapper.MaxDepth` | Maximum nesting depth of recursive mappings (default 64); exceeding it throws `InvalidOperationException`. |
+| `Mapper.UseProfile<TProfile>()` | Registers a profile's `ForMember` overrides for the reflection fallback (idempotent). |
 
 ---
 

@@ -647,6 +647,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         var processedPairs = new HashSet<TypePair>(TypePairComparer.Instance);
         var validPairsByType = new Dictionary<TypePair, GeneratedPair>(TypePairComparer.Instance);
+        var dependencyGraph = new Dictionary<TypePair, HashSet<TypePair>>(TypePairComparer.Instance);
 
         while (pendingPairs.Count > 0)
         {
@@ -675,18 +676,27 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                 validPairsByType[pairKey] = generatedPair;
             }
 
+            dependencyGraph[pairKey] = discoveredDependencies;
+
             foreach (var dependency in discoveredDependencies)
             {
                 AddPendingPair(pairs, pendingPairs, dependency.Source, dependency.Destination, pair.InvocationLocation);
             }
         }
 
-        var validPairs = validPairsByType.Values.ToList();
-
-        if (validPairs.Count == 0)
+        if (validPairsByType.Count == 0)
         {
             return;
         }
+
+        // Pairs that can reach themselves through nested mappings get a depth guard (cyclic object graphs
+        // throw instead of overflowing the stack). Acyclic pairs are emitted without any overhead.
+        foreach (var entry in validPairsByType)
+        {
+            entry.Value.IsRecursive = IsReachableFromItself(entry.Key, dependencyGraph);
+        }
+
+        var validPairs = validPairsByType.Values.ToList();
 
         validPairs.Sort((x, y) => string.CompareOrdinal(x.Key, y.Key));
         for (var i = 0; i < validPairs.Count; i++)
@@ -703,6 +713,29 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         {
             context.AddSource("ModuleInitializerAttribute.g.cs", SourceText.From(ModuleInitializerPolyfillSource, Encoding.UTF8));
         }
+    }
+
+    private static bool IsReachableFromItself(TypePair start, Dictionary<TypePair, HashSet<TypePair>> graph)
+    {
+        if (!graph.TryGetValue(start, out var firstHops))
+            return false;
+
+        var visited = new HashSet<TypePair>(TypePairComparer.Instance);
+        var pending = new Stack<TypePair>(firstHops);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (TypePairComparer.Instance.Equals(current, start))
+                return true;
+
+            if (!visited.Add(current) || !graph.TryGetValue(current, out var next))
+                continue;
+
+            foreach (var hop in next)
+                pending.Push(hop);
+        }
+
+        return false;
     }
 
     private const string ModuleInitializerPolyfillSource =
@@ -1630,7 +1663,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (CanBeNull(sourceProperty.Type))
         {
-            expression = $"{sourceAccess} is null ? default : MapKnown<{sourceTypeName}, {destinationTypeName}>({sourceAccess})";
+            expression = $"{sourceAccess} is null ? default! : MapKnown<{sourceTypeName}, {destinationTypeName}>({sourceAccess})";
         }
         else
         {
@@ -1699,7 +1732,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
             projValue = projValue.Replace(" is null ", " == null ");
             projValue = projValue.Replace(" is not null ", " != null ");
             // Replace "? default :" with "? null :" so expression trees can compile (for reference types)
-            projValue = projValue.Replace("? default :", "? null :");
+            projValue = projValue.Replace("? default! :", "? null! :");
             projections.Add(new ProjectionAssignment(assignment.DestinationPropertyName, projValue, destinationTypeName));
         }
 
@@ -1710,9 +1743,9 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
     {
         if (elemCanBeNull)
         {
-            return $"{sourceAccess} == null ? null : {sourceAccess}.Select(static __e => __e == null ? default({dstElemFqn})! : ProjectKnown<{srcElemFqn}, {dstElemFqn}>(__e)).ToList()";
+            return $"{sourceAccess} == null ? null! : {sourceAccess}.Select(static __e => __e == null ? default({dstElemFqn})! : ProjectKnown<{srcElemFqn}, {dstElemFqn}>(__e)).ToList()";
         }
-        return $"{sourceAccess} == null ? null : {sourceAccess}.Select(static __e => ProjectKnown<{srcElemFqn}, {dstElemFqn}>(__e)).ToList()";
+        return $"{sourceAccess} == null ? null! : {sourceAccess}.Select(static __e => ProjectKnown<{srcElemFqn}, {dstElemFqn}>(__e)).ToList()";
     }
 
     private static IEnumerable<IPropertySymbol> GetAllProperties(ITypeSymbol type)
@@ -2439,11 +2472,34 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 
         foreach (var pair in pairs)
         {
+            // Recursive pairs: MapPair_N is a depth-guarded wrapper around MapPair_N_Core. Every caller
+            // (registry, nested direct calls) goes through the wrapper.
+            var bodyMethodName = pair.IsRecursive ? pair.MethodName + "_Core" : pair.MethodName;
+            if (pair.IsRecursive)
+            {
+                builder.AppendLine();
+                builder.Append("        private static ").Append(pair.DestinationTypeName).Append(' ').Append(pair.MethodName)
+                    .Append('(').Append(pair.SourceTypeName).AppendLine(" source)");
+                builder.AppendLine("        {");
+                builder.AppendLine("            if (!global::MappShark.Internal.MappingDepth.TryEnter())");
+                builder.Append("                global::MappShark.Internal.MappingDepth.ThrowMaxDepthExceeded(typeof(")
+                    .Append(pair.SourceTypeName).Append("), typeof(").Append(pair.DestinationTypeName).AppendLine("));");
+                builder.AppendLine("            try");
+                builder.AppendLine("            {");
+                builder.Append("                return ").Append(bodyMethodName).AppendLine("(source);");
+                builder.AppendLine("            }");
+                builder.AppendLine("            finally");
+                builder.AppendLine("            {");
+                builder.AppendLine("                global::MappShark.Internal.MappingDepth.Exit();");
+                builder.AppendLine("            }");
+                builder.AppendLine("        }");
+            }
+
             builder.AppendLine();
             builder.Append("        private static ");
             builder.Append(pair.DestinationTypeName);
             builder.Append(' ');
-            builder.Append(pair.MethodName);
+            builder.Append(bodyMethodName);
             builder.Append("(");
             builder.Append(pair.SourceTypeName);
             builder.AppendLine(" source)");
@@ -2552,7 +2608,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                             builder.AppendLine("                var __src = " + inline.SourceAccess + ";");
                             builder.AppendLine("                if (__src is null)");
                             builder.AppendLine("                {");
-                            builder.AppendLine("                    destination." + propName + " = null;");
+                            builder.AppendLine("                    destination." + propName + " = null!;");
                             builder.AppendLine("                }");
                             builder.AppendLine("                else");
                             builder.AppendLine("                {");
@@ -2712,7 +2768,7 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
                     if (nestedChain.Any(p => a.ValueExpression.IndexOf(p, StringComparison.Ordinal) >= 0))
                     {
                         // Re-entering a pair that is already being expanded: truncate the recursion.
-                        nestedExpr = "default(" + a.DestinationTypeName + ")";
+                        nestedExpr = "default(" + a.DestinationTypeName + ")!";
                     }
                     else
                     {

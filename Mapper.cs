@@ -10,6 +10,27 @@ namespace MappShark;
 /// </summary>
 public static class Mapper
 {
+    private static int _maxDepth = 64;
+
+    /// <summary>
+    /// Maximum nesting depth of recursive mappings (types that contain themselves, directly or indirectly,
+    /// such as <c>Category.Parent</c> or <c>Order.Customer.Orders</c>). Exceeding it throws
+    /// <see cref="InvalidOperationException"/>, which protects against cyclic object graphs that would otherwise
+    /// end the process with a <see cref="StackOverflowException"/>. Default: 64. Applies to all threads.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
+    public static int MaxDepth
+    {
+        get => System.Threading.Volatile.Read(ref _maxDepth);
+        set
+        {
+            if (value < 1)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "MaxDepth must be at least 1.");
+
+            System.Threading.Volatile.Write(ref _maxDepth, value);
+        }
+    }
+
     /// <summary>
     /// Maps an object from <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.
     /// Only properties annotated with <see cref="MapIndexAttribute"/> are considered (non-indexed properties

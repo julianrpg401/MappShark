@@ -14,7 +14,19 @@ internal static class RuntimeMapInvoker
     {
         var key = new TypePair(sourceType, destinationType);
         var mapper = Cache.GetOrAdd(key, CreateMapper);
-        return mapper(source);
+
+        // Every nested mapping of the reflection fallback goes through here: guard against cyclic graphs.
+        if (!MappingDepth.TryEnter())
+            MappingDepth.ThrowMaxDepthExceeded(sourceType, destinationType);
+
+        try
+        {
+            return mapper(source);
+        }
+        finally
+        {
+            MappingDepth.Exit();
+        }
     }
 
     private static Func<object, object?> CreateMapper(TypePair pair)
