@@ -12,30 +12,43 @@ MappShark generates plain C# mapping code at **compile time**. There is no refle
 
 ## Library Comparison
 
-The table below scores MappShark against the most popular .NET object-mapping libraries across technical criteria. Documentation quality and community size are intentionally excluded — MappShark is a newer library and a direct comparison on those axes would not be meaningful.
+A factual comparison with the most popular .NET object mappers, including the areas where MappShark is behind. If something here is wrong or out of date, please [open an issue](https://github.com/julianrpg401/MappShark/issues).
 
-> Scores are out of 100. Higher is better.
+### Features
 
-| Criterion | AutoMapper | Mapster | Mapperly | **MappShark** |
-|---|:---:|:---:|:---:|:---:|
-| **Runtime performance** ¹ | 50 | 89 | 96 | **94** |
-| **Startup / warm-up overhead** | 30 | 55 | 95 | **90** |
-| **Compile-time safety** | 15 | 20 | 80 | **90** |
-| **Native AOT / trimming support** | 15 | 40 | 95 | **90** |
-| **Configuration simplicity** | 50 | 65 | 60 | **75** |
-| **Name-based automatic mapping** | 90 | 85 | 80 | **75** |
-| **Custom type converters** | 90 | 80 | 65 | **75** |
-| **Collection & dictionary mapping** | 85 | 80 | 70 | **80** |
-| **IQueryable / EF Core projections** | 85 | 80 | 25 | **75** |
-| **Records & init-only support** | 55 | 65 | 85 | **90** |
+| | AutoMapper | Mapster | Mapperly | **MappShark** |
+|---|---|---|---|---|
+| **How mappers are built** | At runtime (expression compilation) | At runtime by default; compile time with Mapster.Tool | Compile time (source generator) | Compile time (source generator); reflection fallback for pairs it cannot generate |
+| **API style** | `Profile` / `CreateMap` / `ForMember`, `IMapper` | `TypeAdapterConfig` fluent API, `Adapt<T>()` | `[Mapper]` partial classes with partial methods | Static `Mapper.Map<TSource, TDest>()`, `Profile` / `CreateMap` / `ForMember`, attributes |
+| **Configuration errors** | At runtime (`AssertConfigurationIsValid`) | At runtime | Build diagnostics | Build diagnostics ([`MSP001`–`MSP021`](#build-time-diagnostics)) |
+| **Unmapped destination members reported** | Yes, at runtime validation | Opt-in, at runtime | Yes, build warnings | No: they keep their default value |
+| **Native AOT / trimming** | Not designed for it | With Mapster.Tool | Yes | Yes for generated mappers; [`StrictGeneratedMode`](#strict-generated-mode) rules out the reflection fallback |
+| **IQueryable projections** | `ProjectTo` | `ProjectToType` | Yes | [`Mapper.Projection()`](#iqueryable-projections-ef-core) (no converters, dictionaries or positional records) |
+| **Automatic flattening** (`CustomerName` ← `Customer.Name`) | Yes | Yes | Yes | No: explicit [`[MapFrom("Customer.Name")]`](#dot-path-notation-nested-property-access) |
+| **Reverse mapping** | `ReverseMap()` | `TwoWays()` | A second mapping method | [`BothWays`](#reverse-mapping-with-bothways) |
+| **Index-based mapping** between differently named types | No | No | No | [`[MapIndex]`](#1-index-based-mapping-mapindex) |
+| **Circular references** | Reference tracking (`PreserveReferences`) | Reference tracking (`PreserveReference`) | Reference tracking (`UseReferenceHandling`) | Not tracked; [`Mapper.MaxDepth`](#recursive-types-and-cyclic-graphs) throws instead of overflowing the stack |
+| **License** | MIT up to v14; dual-licensed (commercial) from v15 | MIT | Apache-2.0 | MIT |
 
-> ¹ Score derived from real BenchmarkDotNet results (net8.0, .NET 8.0.27, Intel i5-4430S):
-> ManualMapping 427 ns · **MappShark 456 ns (1.07×)** · Mapperly 443 ns (1.04×) · Mapster 483 ns (1.13×) · AutoMapper 854 ns (2.00×)
+### Performance
 
-**Key takeaways:**
-- **AutoMapper** and **Mapster** are mature and flexible but rely heavily on runtime reflection, making them incompatible with Native AOT and carrying significant startup costs.
-- **Mapperly** generates code at compile time and has excellent AOT support, but its IQueryable projection story is limited and its configuration model is more verbose.
-- **MappShark** combines compile-time code generation, build-time error reporting, Native AOT compatibility, and first-class EF Core projection support in a single lightweight package.
+One scenario: an order with a nested customer and 25 order lines, with renamed properties on every type. BenchmarkDotNet `ShortRunJob`, .NET 8.0.27, Intel Core i5-4430S. Library versions at the time of the run: AutoMapper 13.0.1, Mapster 7.4.0, Mapperly 4.3.1.
+
+| Method | Mean | Ratio |
+|---|---:|---:|
+| Hand-written mapping (baseline) | 427 ns | 1.00 |
+| Mapperly | 443 ns | 1.04 |
+| **MappShark** | **456 ns** | **1.07** |
+| Mapster | 483 ns | 1.13 |
+| AutoMapper | 854 ns | 2.00 |
+
+Compile-time mappers end up close to hand-written code, and the differences between them are small; measure your own models before choosing on speed alone. To reproduce: `dotnet run -c Release --project benchmarks/MappShark.Benchmarks`.
+
+### Which one to choose
+
+- **MappShark** if you are leaving AutoMapper and want to keep the `Profile` / `CreateMap` / `ForMember` style with compile-time generation and an MIT license, or if you need index-based mapping between types with different names.
+- **Mapperly** if you want the most established source-generator mapper: automatic flattening, unmapped-member diagnostics, reference handling and a large community.
+- **AutoMapper** or **Mapster** if you rely on runtime configuration and do not target Native AOT.
 
 ---
 
