@@ -355,6 +355,8 @@ var dto  = Mapper.Map<UserEntity, UserDto>(user);           // dto.PasswordHash 
 - An explicit mapping that contradicts it is build error `MSP021`: `[MapIndex]` on the same property, a `[MapFrom]` / `[MapTo]` (or dot-path segment) that references it, or a `ForMember` that targets it. A `ForMember` resolver can still **read** an ignored source property explicitly (e.g. `src => src.Id`), which is the way to map it in one direction only.
 - Applied by both the generated mappers and the reflection fallback, and excluded from projections.
 
+> **Available since v3.0.0**
+
 ---
 
 ## Records and Init-Only Properties
@@ -485,7 +487,7 @@ Mapper.MaxDepth = 256;
 
 The guard is only emitted for type pairs that can reach themselves through nested mappings; models without recursion pay no runtime cost. The reflection fallback applies the same limit.
 
-> **Available since v1.0.0**
+> **Available since v1.0.0** (`Mapper.MaxDepth` since v3.0.0)
 
 ---
 
