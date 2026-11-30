@@ -357,4 +357,168 @@ public static class Usage { public static DestinationModel Map(SourceModel s) =>
         Id = 1,
         Author = new BlogAuthor { Name = "ana", Age = 30, Contact = new BlogContact { Email = "ana@x.com", Floor = 4 } },
     };
+
+    // ── 10. Reflection fallback (private types are skipped by the generator) ────────────────
+
+    private sealed record PrivateLine(string Sku, int Qty);
+    private sealed record PrivateLineDto(string Sku, long Qty);
+
+    private sealed class PrivateOrder
+    {
+        public PrivateLine? Main { get; set; }
+        public List<PrivateLine> Lines { get; set; } = new();
+    }
+
+    private sealed class PrivateOrderDto
+    {
+        public PrivateLineDto? Main { get; set; }
+        public List<PrivateLineDto> Lines { get; set; } = new();
+    }
+
+    private sealed class PrivateNumbers
+    {
+        public int Int { get; set; }
+        public float Float { get; set; }
+        public char Char { get; set; }
+        public long? NullableLong { get; set; }
+        public int? NullInt { get; set; }
+        public DateTime When { get; set; }
+        public List<int> Values { get; set; } = new();
+    }
+
+    private sealed class PrivateWideNumbers
+    {
+        public long Int { get; set; }
+        public double Float { get; set; }
+        public int Char { get; set; }
+        public double NullableLong { get; set; } = -1;
+        public double NullInt { get; set; } = -1;
+        public DateTimeOffset When { get; set; }
+        public List<decimal> Values { get; set; } = new();
+    }
+
+    private sealed class PrivateIndexed
+    {
+        public string Name { get; set; } = string.Empty;
+        public string this[int index] { get => Name; set => Name = value; }
+    }
+
+    private class PrivateBase
+    {
+        public object? Value { get; set; }
+    }
+
+    private sealed class PrivateDerived : PrivateBase
+    {
+        public new string? Value { get; set; }
+    }
+
+    private sealed class PrivateDerivedDto
+    {
+        public string? Value { get; set; }
+    }
+
+    private sealed class PrivateDictionarySource
+    {
+        public int Id { get; set; }
+        public Dictionary<string, int> Scores { get; set; } = new();
+    }
+
+    private sealed class PrivateDictionaryDestination
+    {
+        public int Id { get; set; }
+        public Dictionary<object, int>? Scores { get; set; }
+    }
+
+    private sealed class PrivateIndexedSource
+    {
+        [MapIndex(0)] public int Id { get; set; }
+    }
+
+    private sealed class PrivateMissingIndexDestination
+    {
+        [MapIndex(0)] public int Id { get; set; }
+        [MapIndex(1)] public int Missing { get; set; }
+    }
+
+    [Fact]
+    public void ReflectionFallback_NestedPositionalRecords_AreMapped()
+    {
+        // Previously: "violates the constraint of type 'TDestination'" (stale `new()` constraint).
+        var dto = Mapper.Map<PrivateOrder, PrivateOrderDto>(new PrivateOrder
+        {
+            Main = new PrivateLine("a", 1),
+            Lines = { new PrivateLine("b", 2) },
+        });
+
+        Assert.Equal(new PrivateLineDto("a", 1), dto.Main);
+        Assert.Equal(new PrivateLineDto("b", 2), Assert.Single(dto.Lines));
+    }
+
+    [Fact]
+    public void ReflectionFallback_ImplicitConversions_MatchGeneratedCode()
+    {
+        var when = new DateTime(2024, 5, 1, 0, 0, 0, DateTimeKind.Utc);
+        var dto = Mapper.Map<PrivateNumbers, PrivateWideNumbers>(new PrivateNumbers
+        {
+            Int = 5,
+            Float = 1.5f,
+            Char = 'A',
+            NullableLong = 7,
+            NullInt = null,
+            When = when,
+            Values = { 1, 2 },
+        });
+
+        Assert.Equal(5L, dto.Int);              // int → long
+        Assert.Equal(1.5d, dto.Float);          // float → double
+        Assert.Equal(65, dto.Char);             // char → int
+        Assert.Equal(7d, dto.NullableLong);     // long? → double
+        Assert.Equal(0d, dto.NullInt);          // null int? → default(double)
+        Assert.Equal(new DateTimeOffset(when), dto.When); // implicit operator
+        Assert.Equal(new[] { 1m, 2m }, dto.Values);       // element conversion
+    }
+
+    [Fact]
+    public void ReflectionFallback_ConfigurationError_ThrowsInvalidOperationExceptionEveryTime()
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var exception = Assert.Throws<InvalidOperationException>(() =>
+                Mapper.Map<PrivateIndexedSource, PrivateMissingIndexDestination>(new PrivateIndexedSource()));
+            Assert.Contains("[MapIndex(1)]", exception.Message);
+        }
+    }
+
+    [Fact]
+    public void ReflectionFallback_IndexersAndHiddenProperties_AreHandled()
+    {
+        Assert.Equal("x", Mapper.Map<PrivateIndexed, PrivateIndexed>(new PrivateIndexed { Name = "x" }).Name);
+        Assert.Equal("v", Mapper.Map<PrivateDerived, PrivateDerivedDto>(new PrivateDerived { Value = "v" }).Value);
+    }
+
+    [Fact]
+    public void ReflectionFallback_DictionaryWithIncompatibleKeyType_IsSkipped()
+    {
+        var dto = Mapper.Map<PrivateDictionarySource, PrivateDictionaryDestination>(
+            new PrivateDictionarySource { Id = 3, Scores = { ["a"] = 1 } });
+
+        Assert.Equal(3, dto.Id);
+        Assert.Null(dto.Scores);
+    }
+
+    [Fact]
+    public void Generator_TypesWithIndexers_GenerateCompilableCode()
+    {
+        var result = GeneratorHarness.Run(@"
+using MappShark;
+public sealed class SourceModel { public string Name { get; set; } = """"; public string this[int i] { get => Name; set => Name = value; } }
+public sealed class DestinationModel { public string Name { get; set; } = """"; public string this[int i] { get => Name; set => Name = value; } }
+public static class Usage { public static DestinationModel Map(SourceModel s) => Mapper.Map<SourceModel, DestinationModel>(s); }
+");
+
+        Assert.Empty(result.GeneratorDiagnostics.Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.DoesNotContain("this[]", result.GeneratedSource);
+        Assert.Empty(result.OutputErrors);
+    }
 }

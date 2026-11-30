@@ -35,13 +35,14 @@ internal static class RuntimeMapInvoker
         catch (Exception exception) when (exception is ArgumentException || exception is InvalidOperationException)
         {
             throw new InvalidOperationException(
-                $"Unable to map from '{pair.SourceType.FullName}' to '{pair.DestinationType.FullName}'. Destination must satisfy Mapper.Map generic constraints.",
+                $"Unable to create a mapper from '{pair.SourceType.FullName}' to '{pair.DestinationType.FullName}'.",
                 exception);
         }
     }
 
+    // No `new()` constraint: Mapper.Map has none, and positional records (no parameterless constructor)
+    // are valid nested destinations.
     private static object? MapGeneric<TSource, TDestination>(object source)
-        where TDestination : new()
     {
         return Mapper.Map<TSource, TDestination>((TSource)source);
     }

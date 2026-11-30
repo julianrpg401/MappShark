@@ -190,6 +190,8 @@ var dto = Mapper.Map<ProductEntity, ProductDto>(entity);
 
 Primitives, enums, `Nullable<T>` and types from the `System` namespace (`DateTime`, `Guid`, `TimeSpan`, …) are never treated as nested objects, so they are never silently mapped to an empty default value.
 
+The reflection fallback applies the same rules, including implicit numeric widening (`int → long`, `float → double`, …) and user-defined `implicit` operators, so a pair maps identically whether or not its mapper was generated.
+
 > **Available since v1.0.0**
 
 ### 3. Name Override Attributes (`[MapFrom]` / `[MapTo]`)

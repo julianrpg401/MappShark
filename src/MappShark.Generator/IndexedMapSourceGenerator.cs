@@ -1639,6 +1639,10 @@ public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
         {
             foreach (var member in namedType.GetMembers().OfType<IPropertySymbol>())
             {
+                // Indexers ("this[]") cannot be read or assigned as plain members.
+                if (member.IsIndexer)
+                    continue;
+
                 // Derived-class declaration takes priority; skip base-class duplicate names.
                 if (seen.Add(member.Name))
                     yield return member;

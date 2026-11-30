@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 
 namespace MappShark.Internal;
 
@@ -14,7 +15,13 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
     private static readonly ConcurrentDictionary<string, PropertyInfo?> ForMemberPropCache =
         new(StringComparer.Ordinal);
 
-    public static readonly Func<TSource, TDestination> Map = BuildMapper();
+    // Built lazily instead of in a static field initializer: a configuration error (e.g. a missing [MapIndex])
+    // surfaces as the original InvalidOperationException on every call, not as a TypeInitializationException
+    // that leaves the closed generic type permanently unusable.
+    private static readonly Lazy<Func<TSource, TDestination>> Mapper =
+        new(BuildMapper, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    public static TDestination Map(TSource source) => Mapper.Value(source);
 
     private static Func<TSource, TDestination> BuildMapper()
     {
@@ -136,7 +143,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         {
             var prop = ForMemberPropCache.GetOrAdd(
                 over.PropertyName,
-                name => typeof(TDestination).GetProperty(name, BindingFlags.Instance | BindingFlags.Public));
+                name => FindMappableProperty(typeof(TDestination), name));
 
             if (prop is null || prop.SetMethod is null)
                 continue;
@@ -184,7 +191,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         }
 
         // Name-based fallback + [MapFrom]/[MapTo] overrides
-        var sourceByName = sourceType.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+        var sourceByName = GetMappableProperties(sourceType)
             .Where(p => p.GetMethod is not null && p.GetMethod.IsPublic && !sourceMappedByIndex.Contains(p.Name))
             .ToDictionary(p => p.Name, StringComparer.Ordinal);
 
@@ -193,7 +200,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         // because [MapFrom] placed directly on the parameter (without [property: ...]) is
         // not forwarded to the synthesized property by the C# compiler.
         var mapFromOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var destProp in destinationType.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        foreach (var destProp in GetMappableProperties(destinationType))
         {
             var mapFrom = destProp.GetCustomAttribute<MapFromAttribute>(inherit: true)
                 ?? GetPositionalParameterAttribute<MapFromAttribute>(destinationType, destProp.Name);
@@ -203,7 +210,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
 
         // [MapTo("Y")] on source property → destPropName → (sourceProp, optional converter)
         var mapToOverrides = new Dictionary<string, (PropertyInfo Property, Type? ConverterType)>(StringComparer.Ordinal);
-        foreach (var srcProp in sourceType.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+        foreach (var srcProp in GetMappableProperties(sourceType)
             .Where(p => p.GetMethod is not null && p.GetMethod.IsPublic && !sourceMappedByIndex.Contains(p.Name)))
         {
             var mapTo = srcProp.GetCustomAttribute<MapToAttribute>(inherit: true)
@@ -216,7 +223,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             }
         }
 
-        foreach (var destProp in destinationType.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        foreach (var destProp in GetMappableProperties(destinationType))
         {
             if (!destProp.CanWrite || destProp.SetMethod is null || !destProp.SetMethod.IsPublic)
                 continue;
@@ -233,7 +240,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
                     // Dot-notation path (e.g. "Author.UserName"):
                     // Source.GetValue reads the first segment; the converter navigates the rest.
                     var segments = fromSourceName.Split('.');
-                    var firstProp = sourceType.GetProperty(segments[0], BindingFlags.Instance | BindingFlags.Public);
+                    var firstProp = FindMappableProperty(sourceType, segments[0]);
                     if (firstProp?.GetMethod is null || !firstProp.GetMethod.IsPublic)
                         continue;
 
@@ -242,14 +249,12 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
                         continue;
 
                     Func<object?, object?> dotConverter;
-                    if (destProp.PropertyType.IsAssignableFrom(finalType))
+                    if (ScalarConversions.TryGet(finalType, destProp.PropertyType, out var dotScalar))
                     {
-                        dotConverter = chainGetter;
-                    }
-                    else if (TryBuildNullableUnwrapConverter(finalType, destProp.PropertyType, out var dotUnwrap))
-                    {
-                        var chainForUnwrap = chainGetter;
-                        dotConverter = v => dotUnwrap(chainForUnwrap(v));
+                        // A null intermediate makes the chain return null; the scalar converter turns that
+                        // into default(T) for non-nullable value-type destinations.
+                        var chainForScalar = chainGetter;
+                        dotConverter = v => dotScalar(chainForScalar(v));
                     }
                     else if (TryBuildCollectionConverter(finalType, destProp.PropertyType, out var colConv))
                     {
@@ -303,13 +308,9 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
                     srcProp!.PropertyType,
                     destProp.PropertyType);
             }
-            else if (destProp.PropertyType.IsAssignableFrom(srcProp.PropertyType))
+            else if (ScalarConversions.TryGet(srcProp.PropertyType, destProp.PropertyType, out var scalarConverter))
             {
-                converter = static v => v;
-            }
-            else if (TryBuildNullableUnwrapConverter(srcProp.PropertyType, destProp.PropertyType, out var unwrapConverter))
-            {
-                converter = unwrapConverter;
+                converter = scalarConverter;
             }
             else
             {
@@ -360,7 +361,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         var props = new PropertyInfo[segments.Length - fromIndex];
         for (var i = fromIndex; i < segments.Length; i++)
         {
-            var prop = currentType.GetProperty(segments[i], BindingFlags.Instance | BindingFlags.Public);
+            var prop = FindMappableProperty(currentType, segments[i]);
             if (prop?.GetMethod is null || !prop.GetMethod.IsPublic)
                 return null;
             props[i - fromIndex] = prop;
@@ -386,7 +387,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
     {
         var result = new Dictionary<int, PropertyInfo>();
 
-        foreach (var property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        foreach (var property in GetMappableProperties(type))
         {
             // Also check the corresponding constructor parameter for positional records.
             var index = (property.GetCustomAttribute<MapIndexAttribute>(inherit: true)
@@ -418,7 +419,7 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
     {
         var result = new Dictionary<int, DestinationPropertyMetadata>();
 
-        foreach (var property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        foreach (var property in GetMappableProperties(type))
         {
             // Also check the corresponding constructor parameter for positional records:
             // [MapIndex] placed directly on the parameter is not forwarded to the synthesized property.
@@ -473,20 +474,9 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
                 destinationMemberType);
         }
 
-        if (destinationMemberType.IsAssignableFrom(sourceMemberType))
+        if (ScalarConversions.TryGet(sourceMemberType, destinationMemberType, out var scalarConverter))
         {
-            return static value => value;
-        }
-
-        var destinationUnderlying = Nullable.GetUnderlyingType(destinationMemberType);
-        if (destinationUnderlying is not null && destinationUnderlying == sourceMemberType)
-        {
-            return static value => value;
-        }
-
-        if (TryBuildNullableUnwrapConverter(sourceMemberType, destinationMemberType, out var unwrapConverter))
-        {
-            return unwrapConverter;
+            return scalarConverter;
         }
 
         if (TryBuildCollectionConverter(sourceMemberType, destinationMemberType, out var collectionConverter))
@@ -575,6 +565,11 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             if (!IsElementMappable(srcValueType, dstValueType))
                 return false;
 
+            // The mapped value is a Dictionary<TSourceKey, TDestValue>; skip destinations it cannot be assigned to
+            // (different key type, SortedDictionary, ...) instead of failing later in PropertyInfo.SetValue.
+            if (!destinationMemberType.IsAssignableFrom(typeof(Dictionary<,>).MakeGenericType(srcKeyType, dstValueType)))
+                return false;
+
             var mapDictMethod = typeof(ReflectionMapperFactory<TSource, TDestination>)
                 .GetMethod(nameof(MapDictionaryCore), BindingFlags.NonPublic | BindingFlags.Static)!
                 .MakeGenericMethod(srcKeyType, srcValueType, dstValueType);
@@ -603,13 +598,8 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
 
     private static bool IsElementMappable(Type sourceElementType, Type destinationElementType)
     {
-        if (destinationElementType.IsAssignableFrom(sourceElementType))
-            return true;
-
-        if (Nullable.GetUnderlyingType(sourceElementType) is { } underlying && destinationElementType.IsAssignableFrom(underlying))
-            return true;
-
-        return CanUseNestedMap(sourceElementType, destinationElementType);
+        return ScalarConversions.TryGet(sourceElementType, destinationElementType, out _)
+            || CanUseNestedMap(sourceElementType, destinationElementType);
     }
 
     private static object? MapCollectionCore<TSourceElement, TDestinationElement>(object? sourceCollection, Type destinationCollectionType)
@@ -677,11 +667,9 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             return default!;
         }
 
-        if (destinationType.IsAssignableFrom(sourceType)
-            || (Nullable.GetUnderlyingType(sourceType) is { } underlying && destinationType.IsAssignableFrom(underlying)))
+        if (ScalarConversions.TryGet(sourceType, destinationType, out var scalarConverter))
         {
-            // A non-null Nullable<T> boxes as T, so the cast also covers the nullable-unwrap case.
-            return (TDestinationElement)(object)sourceElement;
+            return (TDestinationElement)scalarConverter(sourceElement)!;
         }
 
         var mapped = RuntimeMapInvoker.Map(sourceType, destinationType, sourceElement!);
@@ -691,6 +679,28 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         }
 
         return (TDestinationElement)mapped;
+    }
+
+    /// <summary>
+    /// Public instance properties that take part in mapping: indexers are excluded, and when a derived type hides
+    /// a base property with <c>new</c>, only the most-derived declaration is returned (one entry per name, like
+    /// the source generator).
+    /// </summary>
+    private static IEnumerable<PropertyInfo> GetMappableProperties(Type type)
+        => type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+            .Where(property => property.GetIndexParameters().Length == 0)
+            .GroupBy(property => property.Name, StringComparer.Ordinal)
+            .Select(group => group.OrderByDescending(property => InheritanceDepth(property.DeclaringType)).First());
+
+    private static PropertyInfo? FindMappableProperty(Type type, string name)
+        => GetMappableProperties(type).FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal));
+
+    private static int InheritanceDepth(Type? type)
+    {
+        var depth = 0;
+        for (; type is not null; type = type.BaseType)
+            depth++;
+        return depth;
     }
 
     private static bool CanUseNestedMap(Type sourceType, Type destinationType)
@@ -723,23 +733,6 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
 
         var ns = type.Namespace;
         return ns is null || !(ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal));
-    }
-
-    /// <summary>
-    /// <c>Nullable&lt;T&gt;</c> → <c>T</c> (or anything <c>T</c> is assignable to): null becomes <c>default</c>.
-    /// </summary>
-    private static bool TryBuildNullableUnwrapConverter(Type sourceType, Type destinationType, out Func<object?, object?> converter)
-    {
-        var underlying = Nullable.GetUnderlyingType(sourceType);
-        if (underlying is null || !destinationType.IsAssignableFrom(underlying))
-        {
-            converter = null!;
-            return false;
-        }
-
-        var defaultValue = destinationType.IsValueType ? Activator.CreateInstance(destinationType) : null;
-        converter = value => value ?? defaultValue;
-        return true;
     }
 
     private static bool TryGetDictionaryKeyValueTypes(Type type, out Type keyType, out Type valueType)
