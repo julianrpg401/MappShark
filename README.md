@@ -832,7 +832,7 @@ The repository follows **GitFlow**:
 
 Every pull request to `develop` or `main` runs the **CI** workflow: build on Linux and Windows, the test suite, and a package check that ensures the source generator is included in the `.nupkg`.
 
-Pushing a `vX.Y.Z` tag on `main` runs the **Release** workflow. It verifies that the tag matches `<Version>` in `MappShark.csproj`, builds, tests, packs, publishes to nuget.org via Trusted Publishing and creates the GitHub release.
+Pushing a `vX.Y.Z` tag on `main` runs the **Release** workflow. It verifies that the tag matches `<Version>` in `src/MappShark/MappShark.csproj`, builds, tests, packs, publishes to nuget.org via Trusted Publishing and creates the GitHub release.
 
 ```bash
 dotnet build MappShark.slnx

@@ -51,9 +51,9 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not point to a commit on main. Finish the release/hotfix branch into main first."
             exit 1
           fi
-          version=$(dotnet msbuild MappShark.csproj -getProperty:Version)
+          version=$(dotnet msbuild src/MappShark/MappShark.csproj -getProperty:Version)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match <Version>$version</Version> in MappShark.csproj"
+            echo "::error::Tag $GITHUB_REF_NAME does not match <Version>$version</Version> in src/MappShark/MappShark.csproj"
             exit 1
           fi
           echo "Releasing MappShark $version"
@@ -68,7 +68,7 @@ jobs:
         run: dotnet test tests/MappShark.Tests/MappShark.Tests.csproj --configuration Release --no-build
 
       - name: Pack
-        run: dotnet pack MappShark.csproj --configuration Release --no-build --output artifacts
+        run: dotnet pack src/MappShark/MappShark.csproj --configuration Release --no-build --output artifacts
 
       - name: Verify package contents
         shell: bash

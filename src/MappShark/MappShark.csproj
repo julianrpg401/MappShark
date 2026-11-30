@@ -49,7 +49,7 @@ v1.0.0
 - [MapFrom("SourceProp")] / [MapTo("DestProp")]: attribute-driven name remapping.
 - Name-based fallback: properties with the same name are mapped automatically without annotations.
 - Mapper.BothWays: generates forward and reverse mappings in one call.
-- Mapper.MapMany / Mapper.ProjectMany: collection and IQueryable projection support.
+- Mapper.MapMany / Mapper.Projection: collection and IQueryable projection support.
 - MappSharkProfile: centralize all mapping registrations in a profile class.
 - Init-only properties and positional records fully supported via generated initializer/constructor syntax.
 - Mapping errors (missing indexes, attribute conflicts) surface as MSBuild diagnostics (MSP0xx).
@@ -90,23 +90,19 @@ v0.2.0-preview.1
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="src\MappShark.Generator\MappShark.Generator.csproj"
+    <ProjectReference Include="..\MappShark.Generator\MappShark.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false"
                       PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Remove="src\**\*.cs;tests\**\*.cs;benchmarks\**\*.cs" />
-    <None Remove="src\**" />
-    <None Remove="tests\**" />
-    <None Remove="benchmarks\**" />
     <None Remove="nupkg-out\**" />
-    <EmbeddedResource Remove="src\**;tests\**;benchmarks\**" />
     <None Include="MappShark.png" Pack="true" PackagePath="\" />
-    <None Include="README.md" Pack="true" PackagePath="/" />
-    <None Include="LICENSE" Pack="true" PackagePath="/" />
-    <None Include="src\MappShark.Generator\bin\$(Configuration)\netstandard2.0\MappShark.Generator.dll"
+    <!-- README and LICENSE live at the repository root so GitHub renders them. -->
+    <None Include="..\..\README.md" Pack="true" PackagePath="/" Link="README.md" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="/" Link="LICENSE" />
+    <None Include="..\MappShark.Generator\bin\$(Configuration)\netstandard2.0\MappShark.Generator.dll"
           Pack="true"
           PackagePath="analyzers/dotnet/cs"
           Visible="false" />

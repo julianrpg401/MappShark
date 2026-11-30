@@ -81,7 +81,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Pack
-        run: dotnet pack MappShark.csproj --configuration Release --output artifacts
+        run: dotnet pack src/MappShark/MappShark.csproj --configuration Release --output artifacts
 
       # Guards against the v2.1.1 regression: a package without the source generator silently
       # degrades every consumer to the reflection fallback.

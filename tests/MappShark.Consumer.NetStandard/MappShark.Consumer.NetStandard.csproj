@@ -12,7 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\MappShark.csproj" />
+    <ProjectReference Include="..\..\src\MappShark\MappShark.csproj" />
     <ProjectReference Include="..\..\src\MappShark.Generator\MappShark.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false"
