@@ -186,7 +186,7 @@ var dto = Mapper.Map<ProductEntity, ProductDto>(entity);
 | Implicit conversion (`int → long`, `T → T?`, derived → base) | Direct assignment |
 | `T? → T` (e.g. `int? → int`, `int? → long`) | `GetValueOrDefault()`: `null` becomes `default(T)`. Also applied to collection elements and dictionary values, and translatable by EF Core in projections |
 | User-defined class/struct → class/struct | Nested mapper (see [Nested Objects](#nested-objects)) |
-| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically** (`MSP004`). Use a `[MapConverter]` or `ForMember` |
+| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically.** Same-name properties are skipped with warning `MSP019`; with `[MapIndex]`, `[MapFrom]` or `[MapTo]` it is error `MSP004`. Use a `[MapConverter]` or `ForMember` |
 
 Primitives, enums, `Nullable<T>` and types from the `System` namespace (`DateTime`, `Guid`, `TimeSpan`, …) are never treated as nested objects, so they are never silently mapped to an empty default value.
 
@@ -695,7 +695,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP001` | Error | Duplicate `[MapIndex]` on source type |
 | `MSP002` | Error | Duplicate `[MapIndex]` on destination type |
 | `MSP003` | Error | Destination index has no matching source index |
-| `MSP004` | Error | Source and destination indexed properties are type-incompatible |
+| `MSP004` | Error | Properties mapped explicitly (`[MapIndex]`, `[MapFrom]`, `[MapTo]`) are type-incompatible; the message names the attribute |
 | `MSP005` | Error | Indexed source property has no public getter |
 | `MSP006` | Error | Indexed destination property has no public setter |
 | `MSP007` | Error | `[MapIndex]` on a static property |
@@ -710,6 +710,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP016` | Error | `[MapTo]` and `[MapIndex]` used on the same property |
 | `MSP017` | Error | A segment of a `[MapFrom]` dot-path cannot be resolved to a readable public property on the preceding type |
 | `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
+| `MSP019` | Warning | A same-name property is not mapped because the types are incompatible (it keeps its default value) |
 
 ---
 

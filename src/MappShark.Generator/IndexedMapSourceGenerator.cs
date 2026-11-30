@@ -51,12 +51,12 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
     private static readonly DiagnosticDescriptor IncompatibleTypeDescriptor = new(
         id: "MSP004",
-        title: "Indexed properties are not type-compatible",
-        messageFormat: "[MapIndex({0})] is incompatible: source '{1}.{2}' ({3}) cannot map to destination '{4}.{5}' ({6}).",
+        title: "Mapped properties are not type-compatible",
+        messageFormat: "{0} is incompatible: source '{1}.{2}' ({3}) cannot map to destination '{4}.{5}' ({6})",
         category: "MappShark",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true,
-        description: "Indexed source and destination properties must be implicitly assignable or map-compatible.");
+        description: "Properties mapped explicitly ([MapIndex], [MapFrom], [MapTo]) must be implicitly assignable or map-compatible. Use [MapConverter] or ForMember for other conversions.");
 
     private static readonly DiagnosticDescriptor SourceGetterDescriptor = new(
         id: "MSP005",
@@ -124,7 +124,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
     private static readonly DiagnosticDescriptor DestinationConstructionDescriptor = new(
         id: "MSP012",
         title: "Destination type must be constructible",
-        messageFormat: "Type '{0}' used by [MapIndex({1})] must expose a public parameterless constructor to be mapped.",
+        messageFormat: "Type '{0}' used by {1} must expose a public parameterless constructor to be mapped",
         category: "MappShark",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true,
@@ -188,7 +188,19 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         isEnabledByDefault: true,
         description: "Generated mappers rely on module initializers and other C# 9 features. Projects targeting .NET Standard 2.0 or .NET Framework default to C# 7.3 and must opt into a newer language version.");
 
-    private const string ModuleInitializerAttributeMetadataName = "System.Runtime.CompilerServices.ModuleInitializerAttribute";
+    private static readonly DiagnosticDescriptor NameBasedTypeMismatchDescriptor = new(
+        id: "MSP019",
+        title: "Same-name property not mapped: incompatible types",
+        messageFormat: "Property '{0}.{1}' ({2}) is not mapped: the property with the same name on '{3}' has type '{4}', which cannot be converted automatically. Add a [MapConverter] or a ForMember override, or rename one of the properties.",
+        category: "MappShark",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description: "Name-based mapping only applies when the types are compatible. Incompatible same-name properties are skipped (left at their default value) and reported so the omission is not silent.");
+
+    /// <summary>Origin label for same-name matches; compared by reference to tell them apart from explicit overrides.</summary>
+    private static readonly string NameBasedOrigin = "Name-based mapping";
+
+    private const string ModuleInitializerAttributeMetadataName ="System.Runtime.CompilerServices.ModuleInitializerAttribute";
 
     private static readonly Regex SourceReceiverRegex = new(@"\bsource\.", RegexOptions.CultureInvariant);
 
@@ -629,6 +641,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         generatedPair = null!;
 
         var hasErrors = false;
+        Action<Diagnostic> report = context.ReportDiagnostic;
 
         var sourcePropertiesByIndex = CollectIndexedProperties(
             type: pair.SourceType,
@@ -680,16 +693,16 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             if (!TryBuildPropertyAssignment(
                 compilation,
                 pair,
-                index,
+                "[MapIndex(" + index.ToString(CultureInfo.InvariantCulture) + ")]",
                 sourceIndexed,
                 destinationIndexed,
                 mapValueConverterInterfaceSymbol,
                 listTypeSymbol,
-                context,
+                report,
                 discoveredDependencies,
-                ref hasErrors,
                 out var assignment))
             {
+                hasErrors = true;
                 continue;
             }
 
@@ -704,7 +717,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         {
             var destProp = GetAllProperties(pair.DestinationType)
                 .FirstOrDefault(p => !p.IsStatic
-                    && string.Equals(p.Name, forMember.DestinationPropertyName, StringComparison.OrdinalIgnoreCase));
+                    && string.Equals(p.Name, forMember.DestinationPropertyName, StringComparison.Ordinal));
 
             if (destProp is null)
                 continue;
@@ -714,7 +727,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                 continue;
 
             var isInitOnly = destProp.SetMethod?.IsInitOnly == true;
-            assignments.Add(new PropertyAssignment(-2, destProp.Name, forMember.SourceExpression, isInitOnly, isForMember: true));
+            assignments.Add(new PropertyAssignment(destProp.Name, forMember.SourceExpression, isInitOnly, excludeFromProjection: true));
             destinationMappedNames.Add(destProp.Name);
         }
 
@@ -735,7 +748,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
                 if (destinationPropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, destProp)))
                 {
-                    context.ReportDiagnostic(Diagnostic.Create(
+                    report(Diagnostic.Create(
                         MapFromIndexConflictDescriptor,
                         GetLocationOrFallback(destProp, pair.InvocationLocation),
                         pair.DestinationType.ToDisplayString(),
@@ -761,7 +774,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
                 if (sourcePropertiesByIndex.Values.Any(ip => SymbolEqualityComparer.Default.Equals(ip.Property, srcProp)))
                 {
-                    context.ReportDiagnostic(Diagnostic.Create(
+                    report(Diagnostic.Create(
                         MapToIndexConflictDescriptor,
                         GetLocationOrFallback(srcProp, pair.InvocationLocation),
                         pair.SourceType.ToDisplayString(),
@@ -783,15 +796,13 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                         && !sourcePropertiesByIndex.Values.Any(sp => SymbolEqualityComparer.Default.Equals(sp.Property, p)))
             .ToDictionary(p => p.Name, StringComparer.Ordinal);
 
-        var nextFallbackIndex = (destinationPropertiesByIndex.Count > 0 ? destinationPropertiesByIndex.Keys.Max() : -1) + 1;
-
         foreach (var destProperty in GetAllProperties(pair.DestinationType)
             .Where(p => !p.IsStatic && p.SetMethod is not null && p.SetMethod.DeclaredAccessibility == Accessibility.Public
                         && !destinationMappedNames.Contains(p.Name)))
         {
             IPropertySymbol? srcProperty;
             INamedTypeSymbol? mapToConverterType = null;
-            var isExplicitOverride = false;
+            string origin;
 
             if (mapFromOverrides.TryGetValue(destProperty.Name, out var fromSourceName))
             {
@@ -800,7 +811,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                     // Dot-notation path (e.g. "Author.UserName") — validate each segment and emit verbatim expression
                     if (!TryResolveDotPath(fromSourceName, pair.SourceType, out var dotExpr, out var failedSegment))
                     {
-                        context.ReportDiagnostic(Diagnostic.Create(
+                        report(Diagnostic.Create(
                             MapFromDotPathNotFoundDescriptor,
                             GetLocationOrFallback(destProperty, pair.InvocationLocation),
                             destProperty.Name,
@@ -811,7 +822,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                     }
 
                     var isInitOnlyDot = destProperty.SetMethod?.IsInitOnly == true;
-                    assignments.Add(new PropertyAssignment(-2, destProperty.Name, dotExpr, isInitOnlyDot, isForMember: true));
+                    assignments.Add(new PropertyAssignment(destProperty.Name, dotExpr, isInitOnlyDot, excludeFromProjection: true));
                     destinationMappedNames.Add(destProperty.Name);
                     continue;
                 }
@@ -819,7 +830,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                 // [MapFrom("X")] — explicit simple name override on destination property
                 if (!sourceByName.TryGetValue(fromSourceName, out srcProperty))
                 {
-                    context.ReportDiagnostic(Diagnostic.Create(
+                    report(Diagnostic.Create(
                         MapFromSourceNotFoundDescriptor,
                         GetLocationOrFallback(destProperty, pair.InvocationLocation),
                         destProperty.Name,
@@ -829,43 +840,65 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                     continue;
                 }
 
-                isExplicitOverride = true;
+                origin = "[MapFrom(\"" + fromSourceName + "\")]";
             }
             else if (mapToOverrides.TryGetValue(destProperty.Name, out var mapToEntry))
             {
                 // [MapTo("Y")] — explicit name override on source property
                 srcProperty = mapToEntry.Property;
                 mapToConverterType = mapToEntry.ConverterType;
-                isExplicitOverride = true;
+                origin = "[MapTo(\"" + destProperty.Name + "\")]";
             }
-            else if (!sourceByName.TryGetValue(destProperty.Name, out srcProperty))
+            else if (sourceByName.TryGetValue(destProperty.Name, out srcProperty))
+            {
+                origin = NameBasedOrigin;
+            }
+            else
             {
                 continue;
             }
 
-            var fakeSourceIndexed = new IndexedProperty(srcProperty!, null);
-            var fakeDestIndexed = new IndexedProperty(destProperty, mapToConverterType);
+            var isExplicitOverride = !ReferenceEquals(origin, NameBasedOrigin);
+
+            // Explicit overrides report their diagnostics as errors. A same-name match is only a candidate:
+            // if it cannot be mapped, its diagnostics and discovered dependencies are discarded and a single
+            // MSP019 warning is reported instead, so one incompatible property never breaks the build.
+            var candidateDiagnostics = new List<Diagnostic>();
+            var candidateDependencies = new HashSet<TypePair>(TypePairComparer.Instance);
 
             if (!TryBuildPropertyAssignment(
                 compilation,
                 pair,
-                nextFallbackIndex,
-                fakeSourceIndexed,
-                fakeDestIndexed,
+                origin,
+                new IndexedProperty(srcProperty, null),
+                new IndexedProperty(destProperty, mapToConverterType),
                 mapValueConverterInterfaceSymbol,
                 listTypeSymbol,
-                context,
-                discoveredDependencies,
-                ref hasErrors,
+                isExplicitOverride ? report : candidateDiagnostics.Add,
+                candidateDependencies,
                 out var fallbackAssignment))
             {
-                if (!isExplicitOverride)
-                    hasErrors = false; // name-based fallback failures are not errors
+                if (isExplicitOverride)
+                {
+                    hasErrors = true;
+                }
+                else
+                {
+                    report(Diagnostic.Create(
+                        NameBasedTypeMismatchDescriptor,
+                        GetLocationOrFallback(destProperty, pair.InvocationLocation),
+                        pair.DestinationType.ToDisplayString(),
+                        destProperty.Name,
+                        destProperty.Type.ToDisplayString(),
+                        pair.SourceType.ToDisplayString(),
+                        srcProperty.Type.ToDisplayString()));
+                }
+
                 continue;
             }
 
+            discoveredDependencies.UnionWith(candidateDependencies);
             assignments.Add(fallbackAssignment);
-            nextFallbackIndex++;
         }
 
         if (hasErrors)
@@ -945,14 +978,13 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
     private static bool TryBuildPropertyAssignment(
         Compilation compilation,
         MapPairContext pair,
-        int index,
+        string origin,
         IndexedProperty sourceIndexed,
         IndexedProperty destinationIndexed,
         INamedTypeSymbol? mapValueConverterInterfaceSymbol,
         INamedTypeSymbol? listTypeSymbol,
-        SourceProductionContext context,
+        Action<Diagnostic> report,
         HashSet<TypePair> discoveredDependencies,
-        ref bool hasErrors,
         out PropertyAssignment assignment)
     {
         var sourceProperty = sourceIndexed.Property;
@@ -967,56 +999,54 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
                 destinationProperty,
                 destinationIndexed.ConverterType,
                 mapValueConverterInterfaceSymbol,
-                index,
+                origin,
                 pair,
-                context,
+                report,
                 out var converterExpression))
             {
-                hasErrors = true;
                 assignment = default;
                 return false;
             }
 
-            assignment = new PropertyAssignment(index, destinationProperty.Name, converterExpression, isInitOnly);
+            assignment = new PropertyAssignment(destinationProperty.Name, converterExpression, isInitOnly);
             return true;
         }
 
         var directConversion = compilation.ClassifyConversion(sourceProperty.Type, destinationProperty.Type);
         if (directConversion.Exists && directConversion.IsImplicit)
         {
-            assignment = new PropertyAssignment(index, destinationProperty.Name, sourceAccess, isInitOnly);
+            assignment = new PropertyAssignment(destinationProperty.Name, sourceAccess, isInitOnly);
             return true;
         }
 
         if (IsNullableUnwrap(compilation, sourceProperty.Type, destinationProperty.Type))
         {
-            assignment = new PropertyAssignment(index, destinationProperty.Name, sourceAccess + ".GetValueOrDefault()", isInitOnly);
+            assignment = new PropertyAssignment(destinationProperty.Name, sourceAccess + ".GetValueOrDefault()", isInitOnly);
             return true;
         }
 
         if (TryBuildCollectionAssignment(
             compilation,
             pair,
-            index,
+            origin,
             sourceProperty,
             destinationProperty,
             sourceAccess,
             listTypeSymbol,
-            context,
+            report,
             discoveredDependencies,
             out var collectionExpression,
             out var collectionCandidate,
             out var inlineCollection))
         {
             assignment = inlineCollection is not null
-                ? new PropertyAssignment(index, destinationProperty.Name, collectionExpression, inlineCollection, isInitOnly)
-                : new PropertyAssignment(index, destinationProperty.Name, collectionExpression, isInitOnly);
+                ? new PropertyAssignment(destinationProperty.Name, collectionExpression, inlineCollection, isInitOnly)
+                : new PropertyAssignment(destinationProperty.Name, collectionExpression, isInitOnly);
             return true;
         }
 
         if (collectionCandidate)
         {
-            hasErrors = true;
             assignment = default;
             return false;
         }
@@ -1025,27 +1055,26 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             pair,
             sourceProperty,
             destinationProperty,
-            index,
-            context,
+            origin,
+            report,
             discoveredDependencies,
             out var nestedExpression,
             out var nestedCandidate))
         {
-            assignment = new PropertyAssignment(index, destinationProperty.Name, nestedExpression, isInitOnly);
+            assignment = new PropertyAssignment(destinationProperty.Name, nestedExpression, isInitOnly);
             return true;
         }
 
         if (nestedCandidate)
         {
-            hasErrors = true;
             assignment = default;
             return false;
         }
 
-        context.ReportDiagnostic(Diagnostic.Create(
+        report(Diagnostic.Create(
             IncompatibleTypeDescriptor,
             GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
-            index,
+            origin,
             pair.SourceType.ToDisplayString(),
             sourceProperty.Name,
             sourceProperty.Type.ToDisplayString(),
@@ -1053,7 +1082,6 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             destinationProperty.Name,
             destinationProperty.Type.ToDisplayString()));
 
-        hasErrors = true;
         assignment = default;
         return false;
     }
@@ -1063,16 +1091,16 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         IPropertySymbol destinationProperty,
         INamedTypeSymbol converterType,
         INamedTypeSymbol? mapValueConverterInterfaceSymbol,
-        int index,
+        string origin,
         MapPairContext pair,
-        SourceProductionContext context,
+        Action<Diagnostic> report,
         out string expression)
     {
         expression = string.Empty;
 
         if (converterType.IsAbstract || converterType.TypeKind == TypeKind.Interface || !HasPublicParameterlessConstructor(converterType))
         {
-            context.ReportDiagnostic(Diagnostic.Create(
+            report(Diagnostic.Create(
                 ConverterInstantiationDescriptor,
                 GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
                 converterType.ToDisplayString(),
@@ -1083,7 +1111,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (mapValueConverterInterfaceSymbol is null || !ImplementsConverterContract(converterType, mapValueConverterInterfaceSymbol, sourceProperty.Type, destinationProperty.Type))
         {
-            context.ReportDiagnostic(Diagnostic.Create(
+            report(Diagnostic.Create(
                 InvalidConverterDescriptor,
                 GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
                 pair.DestinationType.ToDisplayString(),
@@ -1107,12 +1135,12 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
     private static bool TryBuildCollectionAssignment(
         Compilation compilation,
         MapPairContext pair,
-        int index,
+        string origin,
         IPropertySymbol sourceProperty,
         IPropertySymbol destinationProperty,
         string sourceAccess,
         INamedTypeSymbol? listTypeSymbol,
-        SourceProductionContext context,
+        Action<Diagnostic> report,
         HashSet<TypePair> discoveredDependencies,
         out string expression,
         out bool collectionCandidate,
@@ -1134,10 +1162,10 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             var keyConversion = compilation.ClassifyConversion(srcDictKeyType, dstDictKeyType);
             if (!keyConversion.Exists || !keyConversion.IsImplicit)
             {
-                context.ReportDiagnostic(Diagnostic.Create(
+                report(Diagnostic.Create(
                     IncompatibleTypeDescriptor,
                     GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
-                    index,
+                    origin,
                     pair.SourceType.ToDisplayString(),
                     sourceProperty.Name,
                     sourceProperty.Type.ToDisplayString(),
@@ -1173,10 +1201,10 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             }
             else
             {
-                context.ReportDiagnostic(Diagnostic.Create(
+                report(Diagnostic.Create(
                     IncompatibleTypeDescriptor,
                     GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
-                    index,
+                    origin,
                     pair.SourceType.ToDisplayString(),
                     sourceProperty.Name,
                     sourceProperty.Type.ToDisplayString(),
@@ -1201,12 +1229,12 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         if (!TryBuildCollectionElementProjection(
             compilation,
             pair,
-            index,
+            origin,
             sourceProperty,
             destinationProperty,
             sourceElementType,
             destinationElementType,
-            context,
+            report,
             discoveredDependencies,
             out var projection,
             out var srcElemFqnForInline,
@@ -1245,7 +1273,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             }
         }
 
-        context.ReportDiagnostic(Diagnostic.Create(
+        report(Diagnostic.Create(
             UnsupportedCollectionDestinationDescriptor,
             GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
             pair.DestinationType.ToDisplayString(),
@@ -1258,12 +1286,12 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
     private static bool TryBuildCollectionElementProjection(
         Compilation compilation,
         MapPairContext pair,
-        int index,
+        string origin,
         IPropertySymbol sourceProperty,
         IPropertySymbol destinationProperty,
         ITypeSymbol sourceElementType,
         ITypeSymbol destinationElementType,
-        SourceProductionContext context,
+        Action<Diagnostic> report,
         HashSet<TypePair> discoveredDependencies,
         out string projection,
         out string? normalizedSrcElemFqn,
@@ -1290,10 +1318,10 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (!IsNestedCandidate(sourceElementType, destinationElementType))
         {
-            context.ReportDiagnostic(Diagnostic.Create(
+            report(Diagnostic.Create(
                 IncompatibleTypeDescriptor,
                 GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
-                index,
+                origin,
                 pair.SourceType.ToDisplayString(),
                 sourceProperty.Name,
                 sourceProperty.Type.ToDisplayString(),
@@ -1305,11 +1333,11 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (!CanConstructDestinationType(destinationElementType))
         {
-            context.ReportDiagnostic(Diagnostic.Create(
+            report(Diagnostic.Create(
                 DestinationConstructionDescriptor,
                 GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
                 destinationElementType.ToDisplayString(),
-                index));
+                origin));
             return false;
         }
 
@@ -1342,8 +1370,8 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         MapPairContext pair,
         IPropertySymbol sourceProperty,
         IPropertySymbol destinationProperty,
-        int index,
-        SourceProductionContext context,
+        string origin,
+        Action<Diagnostic> report,
         HashSet<TypePair> discoveredDependencies,
         out string expression,
         out bool nestedCandidate)
@@ -1360,11 +1388,11 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         if (!CanConstructDestinationType(destinationProperty.Type))
         {
-            context.ReportDiagnostic(Diagnostic.Create(
+            report(Diagnostic.Create(
                 DestinationConstructionDescriptor,
                 GetLocationOrFallback(destinationProperty, pair.InvocationLocation),
                 destinationProperty.Type.ToDisplayString(),
-                index));
+                origin));
             return false;
         }
 
@@ -1409,8 +1437,14 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
             // Skip ForMember assignments — their expressions are arbitrary C# that may not be
             // translatable to expression trees (e.g. method calls, aggregates).
-            if (assignment.IsForMember)
+            if (assignment.ExcludeFromProjection)
             {
+                continue;
+            }
+
+            if (assignment.ProjectionExpression is { } explicitProjection)
+            {
+                projections.Add(new ProjectionAssignment(assignment.DestinationPropertyName, explicitProjection, destinationTypeName));
                 continue;
             }
 
@@ -2635,27 +2669,30 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
     private readonly struct PropertyAssignment
     {
-        public PropertyAssignment(int index, string destinationPropertyName, string valueExpression, bool isInitOnly = false, bool isForMember = false)
+        public PropertyAssignment(
+            string destinationPropertyName,
+            string valueExpression,
+            bool isInitOnly = false,
+            bool excludeFromProjection = false,
+            string? projectionExpression = null)
         {
-            Index = index;
             DestinationPropertyName = destinationPropertyName;
             ValueExpression = valueExpression;
             InlineCollection = null;
             IsInitOnly = isInitOnly;
-            IsForMember = isForMember;
+            ExcludeFromProjection = excludeFromProjection;
+            ProjectionExpression = projectionExpression;
         }
 
-        public PropertyAssignment(int index, string destinationPropertyName, string valueExpression, InlineCollectionData inlineCollection, bool isInitOnly = false)
+        public PropertyAssignment(string destinationPropertyName, string valueExpression, InlineCollectionData inlineCollection, bool isInitOnly = false)
         {
-            Index = index;
             DestinationPropertyName = destinationPropertyName;
             ValueExpression = valueExpression;
             InlineCollection = inlineCollection;
             IsInitOnly = isInitOnly;
-            IsForMember = false;
+            ExcludeFromProjection = false;
+            ProjectionExpression = null;
         }
-
-        public int Index { get; }
 
         public string DestinationPropertyName { get; }
 
@@ -2665,9 +2702,14 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         public bool IsInitOnly { get; }
 
-        /// <summary>True when this assignment was generated from a <c>ForMember</c> override in a profile.
-        /// ForMember assignments use verbatim source expressions and are excluded from IQueryable projections.</summary>
-        public bool IsForMember { get; }
+        /// <summary>True for assignments that cannot be part of an expression tree (e.g. <c>ForMember</c> resolvers).</summary>
+        public bool ExcludeFromProjection { get; }
+
+        /// <summary>
+        /// Expression to use in IQueryable projections instead of <see cref="ValueExpression"/>, when the two differ
+        /// (e.g. dot-paths: null-conditional access in mappers, plain member access in expression trees).
+        /// </summary>
+        public string? ProjectionExpression { get; }
     }
 
     private sealed class InlineCollectionData
