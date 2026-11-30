@@ -72,6 +72,8 @@ dotnet add package MappShark
 
 Requires **.NET Standard 2.0** or **.NET 8+**. The source generator is included in the package — no additional setup is needed.
 
+> **.NET Standard 2.0 / .NET Framework projects:** generated mappers need **C# 9 or later**. These targets default to C# 7.3, so add `<LangVersion>9.0</LangVersion>` (or `latest`) to the project. Below C# 9 the generator reports warning `MSP018` and every mapping uses the reflection fallback.
+
 ---
 
 ## Quick Start
@@ -172,6 +174,17 @@ var dto = Mapper.Map<ProductEntity, ProductDto>(entity);
 ```
 
 `[MapIndex]` always takes priority. Name-based mapping only applies to properties that carry no index annotation on either side.
+
+#### Type compatibility
+
+| Source → Destination | Behavior |
+|---|---|
+| Implicit conversion (`int → long`, `T → T?`, derived → base) | Direct assignment |
+| `T? → T` (e.g. `int? → int`, `int? → long`) | `GetValueOrDefault()`: `null` becomes `default(T)`. Also applied to collection elements and dictionary values, and translatable by EF Core in projections |
+| User-defined class/struct → class/struct | Nested mapper (see [Nested Objects](#nested-objects)) |
+| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically** (`MSP004`). Use a `[MapConverter]` or `ForMember` |
+
+Primitives, enums, `Nullable<T>` and types from the `System` namespace (`DateTime`, `Guid`, `TimeSpan`, …) are never treated as nested objects, so they are never silently mapped to an empty default value.
 
 > **Available since v1.0.0**
 
@@ -638,6 +651,18 @@ No EF Core package is required by MappShark itself — `System.Linq.Expressions`
 
 > **Note:** Properties with `[MapConverter]` and dictionary properties are excluded from projections (`MSP013`). Positional records are not supported in projections.
 
+### Recursive types
+
+Expression trees cannot be recursive, so self-referencing (`Category.Parent : Category`) and mutually-referencing types (`Employee.Team.Lead : Employee`) are expanded **one level deep**: a member that would re-enter a type pair already being projected is set to `default` (`null` for references).
+
+```csharp
+// Category → CategoryDto projection:
+//   dto.Parent        → projected
+//   dto.Parent.Parent → null (recursion truncated)
+```
+
+`Mapper.Map` is not affected and follows the whole object graph. Object graphs that contain **cycles** (e.g. `order.Customer.Orders` pointing back to `order`) are not supported yet.
+
 > **Available since v1.0.0**
 
 ---
@@ -680,6 +705,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP015` | Error | `[MapFrom]` and `[MapIndex]` used on the same property |
 | `MSP016` | Error | `[MapTo]` and `[MapIndex]` used on the same property |
 | `MSP017` | Error | A segment of a `[MapFrom]` dot-path cannot be resolved to a readable public property on the preceding type |
+| `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
 
 ---
 
@@ -698,7 +724,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 
 | Framework | Supported |
 |---|:---:|
-| .NET Standard 2.0 | ✅ |
+| .NET Standard 2.0 | ✅ (C# 9+ for generated mappers) |
 | .NET 8 | ✅ |
 | .NET 9+ | ✅ |
 | Native AOT | ✅ |
