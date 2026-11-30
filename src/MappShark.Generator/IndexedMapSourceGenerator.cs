@@ -301,15 +301,23 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             return false;
         }
 
-        return invocation.Expression switch
+        var genericName = invocation.Expression switch
         {
-            MemberAccessExpressionSyntax { Name: GenericNameSyntax genericName } =>
-                (genericName.Identifier.ValueText == "Map" || genericName.Identifier.ValueText == "BothWays") && genericName.TypeArgumentList.Arguments.Count == 2,
-            GenericNameSyntax genericName =>
-                (genericName.Identifier.ValueText == "Map" || genericName.Identifier.ValueText == "BothWays") && genericName.TypeArgumentList.Arguments.Count == 2,
-            _ => false
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax name } => name,
+            GenericNameSyntax name => name,
+            _ => null
         };
+
+        return genericName is not null
+            && genericName.TypeArgumentList.Arguments.Count == 2
+            && IsMapperEntryPoint(genericName.Identifier.ValueText);
     }
+
+    /// <summary>
+    /// <see cref="MapperMetadataName"/> methods whose type arguments register a pair for generation.
+    /// </summary>
+    private static bool IsMapperEntryPoint(string methodName)
+        => methodName is "Map" or "BothWays" or "MapMany" or "Projection";
 
     private static MapInvocationInfo? GetMapInvocation(GeneratorSyntaxContext syntaxContext, CancellationToken cancellationToken)
     {
@@ -323,10 +331,9 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             return null;
         }
 
-        var isMap = string.Equals(methodSymbol.Name, "Map", StringComparison.Ordinal);
         var isBothWays = string.Equals(methodSymbol.Name, "BothWays", StringComparison.Ordinal);
 
-        if ((!isMap && !isBothWays) || methodSymbol.TypeArguments.Length != 2)
+        if (!IsMapperEntryPoint(methodSymbol.Name) || methodSymbol.TypeArguments.Length != 2)
         {
             return null;
         }

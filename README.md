@@ -129,6 +129,8 @@ At runtime, `Mapper.Map` resolves to this method via a cached static delegate. *
 
 For `init`-only properties and records, object-initializer or constructor-call syntax is emitted instead — the only valid way to assign those members after construction.
 
+A type pair is registered for generation by any of these calls: `Mapper.Map`, `Mapper.MapMany`, `Mapper.BothWays` (both directions), `Mapper.Projection`, or `CreateMap` in a [profile](#organizing-mappings-with-profiles). Nested pairs are discovered automatically. Pairs that cannot be generated (private types, generic type parameters, C# < 9) use the reflection fallback; see [Strict Generated Mode](#strict-generated-mode) to forbid it.
+
 ---
 
 ## Mapping Strategies
@@ -614,7 +616,7 @@ Mapper.UseProfile<PostMappingProfile>();
 
 > **Note:** `ForMember` takes priority over name-based fallback. If a destination property is covered by both a `ForMember` override and a same-name auto-mapping, `ForMember` wins.
 
-> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` / `Mapper.ProjectMany()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
+> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
 
 > **Available since v2.0.0**
 

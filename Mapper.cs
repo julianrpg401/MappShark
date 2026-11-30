@@ -75,8 +75,9 @@ public static class Mapper
     /// Properties with <see cref="MapConverterAttribute"/> are excluded from projections.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when no generated projection is available for the pair and strict mode is enabled,
-    /// or when strict mode is off but no generated projection exists.
+    /// Thrown when no generated projection exists for the pair: the source generator is not running
+    /// (e.g. C# &lt; 9, diagnostic MSP018), the pair could not be generated (see the MSP build diagnostics),
+    /// or the destination is a positional record (not supported in projections).
     /// </exception>
     public static Expression<Func<TSource, TDestination>> Projection<TSource, TDestination>()
         where TDestination : new()
@@ -88,7 +89,8 @@ public static class Mapper
 
         throw new InvalidOperationException(
             $"No generated projection was found for '{typeof(TSource).FullName}' -> '{typeof(TDestination).FullName}'. " +
-            "Ensure Mapper.Map<TSource, TDestination>() or Mapper.BothWays<TSource, TDestination>() is called somewhere in the project so the source generator produces a projection.");
+            "Projections are produced at compile time by the MappShark source generator: check that it runs in this project (C# 9 or later, see MSP018), " +
+            "that the pair has no MSP build errors, and that the destination is not a positional record.");
     }
 
     /// <summary>
