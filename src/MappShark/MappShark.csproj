@@ -7,13 +7,39 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <PackageId>MappShark</PackageId>
-    <Version>2.1.1</Version>
+    <Version>3.0.0</Version>
     <Authors>Julian Garcia</Authors>
     <Copyright>Copyright (c) 2026 Julian Garcia</Copyright>
     <RepositoryUrl>https://github.com/julianrpg401/MappShark</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/julianrpg401/MappShark</PackageProjectUrl>
     <PackageReleaseNotes>
+v3.0.0
+Major version because some builds and mappings that worked in 2.x now report errors, warnings or exceptions. Review "Breaking and behavior changes" before upgrading.
+
+Breaking and behavior changes
+- New build error MSP020: ForMember resolvers that cannot be generated (captured locals, instance members or this, private members, method groups, ForMember not chained to CreateMap, destinations without a setter). In 2.x these were silently dropped from generated mappers or produced uncompilable code.
+- Build error MSP004 for [MapIndex] / [MapFrom] / [MapTo] mappings that need an explicit conversion (e.g. long to int, DateTimeOffset to DateTime). In 2.x they were treated as nested objects and silently mapped to default values (data loss).
+- Same-name properties with incompatible types (e.g. long to int, string to int, enum to int) are skipped with warning MSP019 and keep their default value. In 2.x some of them were silently mapped to default values.
+- Mapping a graph nested deeper than Mapper.MaxDepth (default 64) through recursive types throws InvalidOperationException. Cyclic graphs used to crash the process with an uncatchable StackOverflowException. Raise Mapper.MaxDepth if a deeper graph is legitimate.
+- [MapFrom] dot-paths are null-safe: a null intermediate yields null/default instead of throwing NullReferenceException.
+
+New
+- [MapIgnore]: excludes a property or positional parameter from mapping in both directions (over-posting protection). Honored by generated mappers, the reflection fallback and projections. Contradicting explicit mappings report error MSP021.
+- Mapper.MaxDepth: limits recursion depth. The guard is only emitted for type pairs that can reach themselves; acyclic models pay no runtime cost.
+- MSP018 warning: below C# 9 nothing is generated and the reflection fallback is used.
+- .NET Standard 2.0 / .NET Framework consumers are supported: a ModuleInitializerAttribute polyfill is emitted when missing.
+
+Fixes
+- Mapper.MapMany and Mapper.Projection now register pairs for generation. Pairs used only through them fell back to reflection or threw "No generated projection was found".
+- Nullable&lt;T&gt; to T maps null to default (previously CS0037), including collections, dictionaries and projections.
+- Recursive types no longer break the build; recursive projections are truncated one level deep.
+- ForMember resolvers are rewritten with fully qualified names, so consumer enums, constants and extension methods compile. Repeated UseProfile calls are idempotent and the override registry is thread-safe.
+- Positional records: orphan parameters are generated (default) instead of falling back to reflection, and properties declared in the record body are assigned in an object initializer.
+- [MapFrom] dot-paths are type-checked and included in projections.
+- Reflection fallback aligned with the generator: numeric widening, implicit operators and nullable forms; nested positional records; indexers ignored; configuration errors are a plain InvalidOperationException.
+- Fixed identifier corruption in nested projections (e.g. "Datasource.") and nullable warnings in generated code.
+
 v2.1.1
 - Fix: MappShark.Generator.dll is now correctly included in the analyzers/dotnet/cs package path. The package was previously built without first compiling the generator in Release configuration, resulting in a missing analyzer DLL.
 
