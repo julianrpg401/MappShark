@@ -104,7 +104,7 @@ v0.3.0-preview.1
 v0.2.0-preview.1
 - Name-based fallback, BothWays, MapMany, IQueryable projections, Profiles, MSP013.
     </PackageReleaseNotes>
-    <Description>Zero-overhead object mapper for .NET. Uses a Roslyn source generator to emit plain C# mappers at compile time — no reflection on the hot path, mapping errors as build errors, IQueryable projection support, name-based fallback, reverse mapping, and Native AOT friendly.</Description>
+    <Description>Compile-time object mapper for .NET. A Roslyn source generator emits plain C# mappers — no reflection in generated mappers, configuration mistakes as build errors, an AutoMapper-style API (Profile, CreateMap, ForMember), IQueryable projection support, name-based fallback, reverse mapping, and Native AOT friendly.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>mapper;object-mapper;source-generator;roslyn;dto;mapping;dotnet;aot;ef-core;projection;performance</PackageTags>

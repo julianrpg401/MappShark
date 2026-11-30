@@ -24,12 +24,12 @@ public static class QuickBenchmarks
     private const int MemoryIters  = 10_000;
     private static readonly double TickToNs = 1e9 / Stopwatch.Frequency;
 
-    // ── Pre-refactor baseline (from README.md – BenchmarkDotNet, net8.0)
-    private const double PreRefactorManualNs     = 427;
-    private const double PreRefactorMappSharkNs  = 456;
-    private const double PreRefactorMapperlyNs   = 443;
-    private const double PreRefactorMapsterNs    = 483;
-    private const double PreRefactorAutoMapperNs = 854;
+    // ── Baseline published in README.md (BenchmarkDotNet, net8.0) ──────────
+    private const double ReadmeManualNs     = 427;
+    private const double ReadmeMappSharkNs  = 456;
+    private const double ReadmeMapperlyNs   = 443;
+    private const double ReadmeMapsterNs    = 483;
+    private const double ReadmeAutoMapperNs = 854;
 
     // ── Result record ────────────────────────────────────────────────────────
     private readonly record struct Result(
@@ -53,12 +53,14 @@ public static class QuickBenchmarks
         var (autoMapper, autoSetupMs)     = TimeSetup(BuildAutoMapper);
         var (mapsterCfg, mapsterSetupMs)  = TimeSetup(BuildMapsterConfig);
         var (mapperly,   mapperlySetupMs) = TimeSetup(() => new MapperlyMapper());
-        const double mappSharkSetupMs     = 0.0; // done by [ModuleInitializer] before Main()
+        // MappShark registers its mappers in a [ModuleInitializer] that runs before Main(),
+        // so that cost is not measured here (it is not zero).
+        const double mappSharkSetupMs     = double.NaN;
 
         Console.WriteLine($"  AutoMapper  : {autoSetupMs,9:F3} ms  (config build + IMapper creation)");
         Console.WriteLine($"  Mapster     : {mapsterSetupMs,9:F3} ms  (config + Compile())");
         Console.WriteLine($"  Mapperly    : {mapperlySetupMs,9:F3} ms  (mapper instantiation)");
-        Console.WriteLine($"  MappShark   : {mappSharkSetupMs,9:F3} ms  ([ModuleInitializer] – before Main)");
+        Console.WriteLine($"  MappShark   :  not measured  ([ModuleInitializer] runs before Main)");
         Console.WriteLine($"  Manual      :      N/A");
         Console.WriteLine();
 
@@ -69,7 +71,7 @@ public static class QuickBenchmarks
 
         var results = new[]
         {
-            Measure("Manual",     () => _ = ManualMap(source),                                                        0.0),
+            Measure("Manual",     () => _ = ManualMap(source),                                                 double.NaN),
             Measure("MappShark",  () => _ = MappSharkMapper.Map<OE, OD>(source),                           mappSharkSetupMs),
             Measure("Mapperly",   () => _ = mapperly.MapOrder(source),                                      mapperlySetupMs),
             Measure("Mapster",    () => _ = source.Adapt<OD>(mapsterCfg),                                    mapsterSetupMs),
@@ -85,8 +87,7 @@ public static class QuickBenchmarks
 
         // ── Tables ───────────────────────────────────────────────────────────
         PrintThroughputTable(results);
-        PrintPreVsPost(results);
-        PrintScorecard(results, autoSetupMs, mapsterSetupMs, mapperlySetupMs, mappSharkSetupMs);
+        PrintReadmeBaseline(results);
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -233,147 +234,50 @@ public static class QuickBenchmarks
         foreach (var x in r)
         {
             var ratio = x.NsPerOp / manual.NsPerOp;
+            var setup = double.IsNaN(x.SetupMs) ? "     n/a" : $"{x.SetupMs,6:F2} ms";
             Console.WriteLine(
-                $"  {x.Library,-12} {x.NsPerOp,9:F1} {ratio,10:F2}x {x.BytesPerOp,8} {x.FirstCallUs,9:F1} µs {x.SetupMs,6:F2} ms");
+                $"  {x.Library,-12} {x.NsPerOp,9:F1} {ratio,10:F2}x {x.BytesPerOp,8} {x.FirstCallUs,9:F1} µs {setup}");
         }
         Console.WriteLine();
     }
 
-    private static void PrintPreVsPost(Result[] r)
+    // Compares this run with the numbers published in README.md, to spot MappShark regressions.
+    // This harness uses a Stopwatch loop, not BenchmarkDotNet, so compare ratios rather than raw ns.
+    private static void PrintReadmeBaseline(Result[] r)
     {
-        Heading("Pre-refactor  vs  Post-refactor  (MappShark focus)");
-        Console.WriteLine($"  {"Library",-12} {"Pre (ns/op)",12} {"Post (ns/op)",13} {"Delta",8}");
-        Console.WriteLine($"  {Dash(12)} {Dash(12)} {Dash(13)} {Dash(8)}");
+        Heading("README baseline  vs  this run");
+        Console.WriteLine($"  {"Library",-12} {"README (ns/op)",15} {"This run (ns/op)",17} {"Delta",8}");
+        Console.WriteLine($"  {Dash(12)} {Dash(15)} {Dash(17)} {Dash(8)}");
 
-        (string lib, double pre)[] baselines =
+        (string lib, double baseline)[] baselines =
         [
-            ("Manual",     PreRefactorManualNs),
-            ("MappShark",  PreRefactorMappSharkNs),
-            ("Mapperly",   PreRefactorMapperlyNs),
-            ("Mapster",    PreRefactorMapsterNs),
-            ("AutoMapper", PreRefactorAutoMapperNs),
+            ("Manual",     ReadmeManualNs),
+            ("MappShark",  ReadmeMappSharkNs),
+            ("Mapperly",   ReadmeMapperlyNs),
+            ("Mapster",    ReadmeMapsterNs),
+            ("AutoMapper", ReadmeAutoMapperNs),
         ];
 
-        foreach (var (lib, pre) in baselines)
+        foreach (var (lib, baseline) in baselines)
         {
-            var post  = r.First(x => x.Library == lib).NsPerOp;
-            var delta = post - pre;
-            var sign  = delta <= 0 ? "▲ faster" : "▼ slower";
-            Console.WriteLine($"  {lib,-12} {pre,12:F1} {post,13:F1} {delta,+7:F1} ns  {sign}");
+            var current = r.First(x => x.Library == lib).NsPerOp;
+            var delta   = current - baseline;
+            var sign    = delta <= 0 ? "▲ faster" : "▼ slower";
+            Console.WriteLine($"  {lib,-12} {baseline,15:F1} {current,17:F1} {delta,+7:F1} ns  {sign}");
         }
+
+        // MappShark relative to hand-written code, which cancels out most machine differences.
+        var manual       = r.First(x => x.Library == "Manual").NsPerOp;
+        var mappShark    = r.First(x => x.Library == "MappShark").NsPerOp;
+        var readmeRatio  = ReadmeMappSharkNs / ReadmeManualNs;
+        var currentRatio = mappShark / manual;
+        var change       = (currentRatio - readmeRatio) / readmeRatio * 100.0;
+        var verdict      = Math.Abs(change) < 3.0 ? "unchanged (within noise)" :
+                           change < 0             ? $"improved ({-change:F1}%)" :
+                                                    $"regressed ({change:F1}%)";
+
         Console.WriteLine();
-    }
-
-    private static void PrintScorecard(Result[] r,
-        double autoSetup, double mapsterSetup, double mapperlySetup, double mappSharkSetup)
-    {
-        // Scores are 0-100.  Higher = better.
-        // Performance score: 100 × (best_ns / this_ns)  capped at 100
-        // Memory score: 100 × (best_B / this_B) capped at 100
-        // Setup score: 100 × (1 / (1 + setupMs/10)) normalised; best setup → 100
-
-        var bestNs    = r.Min(x => x.NsPerOp);
-        var bestB     = r.Min(x => x.BytesPerOp);
-
-        double PerfScore(double ns)    => Math.Min(100, Math.Round(100.0 * bestNs / ns));
-        double MemScore(long b)        => b == 0 ? 100 : Math.Min(100, Math.Round(100.0 * bestB / b));
-
-        // Qualitative scores (unchanged from README – design-time characteristics)
-        // compile-time safety, AOT, config simplicity, name-based, converters, projections, records
-        const int Q_AM_Safety  = 15; const int Q_MA_Safety  = 20; const int Q_MP_Safety  = 80; const int Q_MS_Safety  = 90;
-        const int Q_AM_Aot     = 15; const int Q_MA_Aot     = 40; const int Q_MP_Aot     = 95; const int Q_MS_Aot     = 90;
-        const int Q_AM_Cfg     = 50; const int Q_MA_Cfg     = 65; const int Q_MP_Cfg     = 60; const int Q_MS_Cfg     = 75;
-        const int Q_AM_Name    = 90; const int Q_MA_Name    = 85; const int Q_MP_Name    = 80; const int Q_MS_Name    = 75;
-        const int Q_AM_Conv    = 90; const int Q_MA_Conv    = 80; const int Q_MP_Conv    = 65; const int Q_MS_Conv    = 75;
-        const int Q_AM_Col     = 85; const int Q_MA_Col     = 80; const int Q_MP_Col     = 70; const int Q_MS_Col     = 80;
-        const int Q_AM_Proj    = 85; const int Q_MA_Proj    = 80; const int Q_MP_Proj    = 25; const int Q_MS_Proj    = 75;
-        const int Q_AM_Rec     = 55; const int Q_MA_Rec     = 65; const int Q_MP_Rec     = 85; const int Q_MS_Rec     = 90;
-
-        var msPost  = r.First(x => x.Library == "MappShark");
-        var mpPost  = r.First(x => x.Library == "Mapperly");
-        var maPost  = r.First(x => x.Library == "Mapster");
-        var amPost  = r.First(x => x.Library == "AutoMapper");
-
-        // Startup score uses setup time + first-call; MappShark benefits from ModuleInitializer
-        double StartupScore(double setupMs, double firstUs) =>
-            Math.Round(100.0 / (1.0 + (setupMs + firstUs / 1000.0) / 8.0));
-
-        Heading("Comprehensive Scorecard  (0–100, higher = better)");
-        Console.WriteLine($"  {"Criterion",-35} {"AutoMapper",11} {"Mapster",9} {"Mapperly",10} {"MappShark",11}");
-        Console.WriteLine($"  {Dash(35)} {Dash(11)} {Dash(9)} {Dash(10)} {Dash(11)}");
-
-        ScoreLine("Runtime performance (measured)",
-            PerfScore(amPost.NsPerOp), PerfScore(maPost.NsPerOp),
-            PerfScore(mpPost.NsPerOp), PerfScore(msPost.NsPerOp));
-
-        ScoreLine("Memory efficiency (measured)",
-            MemScore(amPost.BytesPerOp), MemScore(maPost.BytesPerOp),
-            MemScore(mpPost.BytesPerOp), MemScore(msPost.BytesPerOp));
-
-        ScoreLine("Startup / warm-up overhead (measured)",
-            StartupScore(autoSetup,    amPost.FirstCallUs),
-            StartupScore(mapsterSetup, maPost.FirstCallUs),
-            StartupScore(mapperlySetup,mpPost.FirstCallUs),
-            StartupScore(mappSharkSetup, msPost.FirstCallUs));
-
-        ScoreLine("Compile-time safety (qualitative)",
-            Q_AM_Safety, Q_MA_Safety, Q_MP_Safety, Q_MS_Safety);
-
-        ScoreLine("Native AOT / trimming (qualitative)",
-            Q_AM_Aot, Q_MA_Aot, Q_MP_Aot, Q_MS_Aot);
-
-        ScoreLine("Configuration simplicity (qualitative)",
-            Q_AM_Cfg, Q_MA_Cfg, Q_MP_Cfg, Q_MS_Cfg);
-
-        ScoreLine("Name-based auto-mapping (qualitative)",
-            Q_AM_Name, Q_MA_Name, Q_MP_Name, Q_MS_Name);
-
-        ScoreLine("Custom type converters (qualitative)",
-            Q_AM_Conv, Q_MA_Conv, Q_MP_Conv, Q_MS_Conv);
-
-        ScoreLine("Collections & dictionaries (qualitative)",
-            Q_AM_Col, Q_MA_Col, Q_MP_Col, Q_MS_Col);
-
-        ScoreLine("IQueryable / EF Core projections (qualitative)",
-            Q_AM_Proj, Q_MA_Proj, Q_MP_Proj, Q_MS_Proj);
-
-        ScoreLine("Records & init-only (qualitative)",
-            Q_AM_Rec, Q_MA_Rec, Q_MP_Rec, Q_MS_Rec);
-
-        // Totals
-        Console.WriteLine($"  {Dash(35)} {Dash(11)} {Dash(9)} {Dash(10)} {Dash(11)}");
-
-        double Avg(params double[] v) => Math.Round(v.Average());
-
-        var amAvg = Avg(PerfScore(amPost.NsPerOp), MemScore(amPost.BytesPerOp),
-            StartupScore(autoSetup, amPost.FirstCallUs),
-            Q_AM_Safety, Q_AM_Aot, Q_AM_Cfg, Q_AM_Name, Q_AM_Conv, Q_AM_Col, Q_AM_Proj, Q_AM_Rec);
-        var maAvg = Avg(PerfScore(maPost.NsPerOp), MemScore(maPost.BytesPerOp),
-            StartupScore(mapsterSetup, maPost.FirstCallUs),
-            Q_MA_Safety, Q_MA_Aot, Q_MA_Cfg, Q_MA_Name, Q_MA_Conv, Q_MA_Col, Q_MA_Proj, Q_MA_Rec);
-        var mpAvg = Avg(PerfScore(mpPost.NsPerOp), MemScore(mpPost.BytesPerOp),
-            StartupScore(mapperlySetup, mpPost.FirstCallUs),
-            Q_MP_Safety, Q_MP_Aot, Q_MP_Cfg, Q_MP_Name, Q_MP_Conv, Q_MP_Col, Q_MP_Proj, Q_MP_Rec);
-        var msAvg = Avg(PerfScore(msPost.NsPerOp), MemScore(msPost.BytesPerOp),
-            StartupScore(mappSharkSetup, msPost.FirstCallUs),
-            Q_MS_Safety, Q_MS_Aot, Q_MS_Cfg, Q_MS_Name, Q_MS_Conv, Q_MS_Col, Q_MS_Proj, Q_MS_Rec);
-
-        Console.WriteLine($"  {"AVERAGE SCORE",-35} {amAvg,11:F0} {maAvg,9:F0} {mpAvg,10:F0} {msAvg,11:F0}");
-        Console.WriteLine();
-
-        // Verdict
-        var msPreNs   = PreRefactorMappSharkNs;
-        var msPostNs  = msPost.NsPerOp;
-        var deltaRel  = (msPostNs - msPreNs) / msPreNs * 100.0;
-        var verdict   = Math.Abs(deltaRel) < 3.0 ? "UNCHANGED (within noise)" :
-                        deltaRel < 0                ? $"IMPROVED  ({-deltaRel:F1}% faster)" :
-                                                      $"REGRESSED ({deltaRel:F1}% slower)";
-
-        Console.WriteLine($"  ┌─────────────────────────────────────────────────────────────┐");
-        Console.WriteLine($"  │  MappShark throughput after refactor: {verdict,-25}│");
-        Console.WriteLine($"  │  Startup improvement: ModuleInitializer removes assembly    │");
-        Console.WriteLine($"  │  scanning (~Lazy reflection). First-call is now ~dict lookup│");
-        Console.WriteLine($"  └─────────────────────────────────────────────────────────────┘");
+        Console.WriteLine($"  MappShark vs manual: README {readmeRatio:F2}x, this run {currentRatio:F2}x → {verdict}");
         Console.WriteLine();
     }
 
@@ -403,15 +307,6 @@ public static class QuickBenchmarks
     {
         Console.WriteLine($"  ┌── {title}");
         Console.WriteLine();
-    }
-
-    private static void ScoreLine(string criterion, double am, double ma, double mp, double ms)
-    {
-        // Highlight the winner
-        var scores = new[] { am, ma, mp, ms };
-        var max = scores.Max();
-        string Fmt(double s) => s == max ? $"{s,8:F0} ◄" : $"{s,10:F0}";
-        Console.WriteLine($"  {criterion,-35} {Fmt(am)} {Fmt(ma)} {Fmt(mp)} {Fmt(ms)}");
     }
 
     private static string Dash(int n) => new('-', n);
