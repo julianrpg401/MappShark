@@ -4,6 +4,7 @@
 
 MappShark generates plain C# mapping code at **compile time**. There is no reflection on the hot path, no warm-up cost, and no runtime configuration exceptions — mapping errors become **build errors**.
 
+[![CI](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/MappShark.svg)](https://www.nuget.org/packages/MappShark)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -61,6 +62,7 @@ The table below scores MappShark against the most popular .NET object-mapping li
 15. [Build-Time Diagnostics](#build-time-diagnostics)
 16. [API Reference](#api-reference)
 17. [Targets & Compatibility](#targets--compatibility)
+18. [Contributing & Releases](#contributing--releases)
 
 ---
 
@@ -729,6 +731,29 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | .NET 9+ | ✅ |
 | Native AOT | ✅ |
 | Blazor / MAUI | ✅ |
+
+---
+
+## Contributing & Releases
+
+The repository follows **GitFlow**:
+
+| Branch | Purpose |
+|---|---|
+| `develop` | Default branch; integration of finished work |
+| `feature/*`, `bugfix/*` | Created from `develop`, merged back through a pull request |
+| `release/x.y.z` | Created from `develop` to prepare a release (version bump, release notes), merged into `main` and back into `develop` |
+| `hotfix/x.y.z` | Created from `main` for urgent fixes, merged into `main` and `develop` |
+| `main` | Released code only; every release is tagged `vX.Y.Z` |
+
+Every pull request to `develop` or `main` runs the **CI** workflow: build on Linux and Windows, the test suite, and a package check that ensures the source generator is included in the `.nupkg`.
+
+Pushing a `vX.Y.Z` tag on `main` runs the **Release** workflow. It verifies that the tag matches `<Version>` in `MappShark.csproj`, builds, tests, packs, publishes to nuget.org via Trusted Publishing and creates the GitHub release.
+
+```bash
+dotnet build MappShark.slnx
+dotnet test tests/MappShark.Tests/MappShark.Tests.csproj
+```
 
 ---
 

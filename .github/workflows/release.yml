@@ -1,0 +1,97 @@
+name: Release
+
+# GitFlow: a release is finished by merging release/x.y.z (or hotfix/x.y.z) into main and pushing
+# the tag vX.Y.Z on that merge commit. The tag triggers this workflow, which publishes to nuget.org
+# using Trusted Publishing (OIDC, short-lived key; no long-lived API key stored in the repo).
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  publish:
+    name: Publish to NuGet
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: nuget
+    permissions:
+      contents: write   # create the GitHub release
+      id-token: write   # NuGet Trusted Publishing (OIDC)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Verify tag is on main and matches the package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME does not point to a commit on main. Finish the release/hotfix branch into main first."
+            exit 1
+          fi
+          version=$(dotnet msbuild MappShark.csproj -getProperty:Version)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match <Version>$version</Version> in MappShark.csproj"
+            exit 1
+          fi
+          echo "Releasing MappShark $version"
+
+      - name: Restore
+        run: dotnet restore MappShark.slnx
+
+      - name: Build
+        run: dotnet build MappShark.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test tests/MappShark.Tests/MappShark.Tests.csproj --configuration Release --no-build
+
+      - name: Pack
+        run: dotnet pack MappShark.csproj --configuration Release --no-build --output artifacts
+
+      - name: Verify package contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=$(ls artifacts/MappShark.*.nupkg | grep -v '\.snupkg$')
+          unzip -l "$package" | grep -q analyzers/dotnet/cs/MappShark.Generator.dll \
+            || { echo "::error::MappShark.Generator.dll is missing from the package"; exit 1; }
+
+      - name: NuGet login (Trusted Publishing)
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push to nuget.org
+        run: >
+          dotnet nuget push "artifacts/*.nupkg"
+          --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}"
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" artifacts/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

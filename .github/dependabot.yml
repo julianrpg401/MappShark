@@ -1,0 +1,26 @@
+version: 2
+updates:
+  # Keeps the SHA-pinned actions in .github/workflows up to date.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ['*']
+
+  - package-ecosystem: nuget
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      test-dependencies:
+        patterns: ['xunit*', 'Microsoft.NET.Test.Sdk', 'coverlet.*']
+      benchmark-dependencies:
+        patterns: ['BenchmarkDotNet', 'AutoMapper', 'Mapster', 'Riok.Mapperly']
+    ignore:
+      # Pinned on purpose: the Roslyn version the generator compiles against is the minimum
+      # compiler (SDK / Visual Studio) consumers need. Raise it deliberately, not via Dependabot.
+      - dependency-name: Microsoft.CodeAnalysis.CSharp
