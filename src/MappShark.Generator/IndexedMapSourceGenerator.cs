@@ -14,7 +14,7 @@ using Microsoft.CodeAnalysis.Text;
 namespace MappShark.Generator;
 
 [Generator(LanguageNames.CSharp)]
-public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
+public sealed partial class IndexedMapSourceGenerator : IIncrementalGenerator
 {
     private const string MapperMetadataName = "MappShark.Mapper";
     private const string MapIndexAttributeMetadataName = "MappShark.MapIndexAttribute";
@@ -226,6 +226,16 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             .Where(static invocation => invocation is not null)
             .Select(static (invocation, _) => invocation!.Value);
 
+        var unchainedForMembers = context.SyntaxProvider
+            .CreateSyntaxProvider(
+                static (node, _) => IsCandidateForMemberInvocation(node),
+                static (syntaxContext, cancellationToken) => GetUnchainedForMemberDiagnostic(syntaxContext, cancellationToken))
+            .Where(static diagnostic => diagnostic is not null)
+            .Select(static (diagnostic, _) => diagnostic!);
+
+        context.RegisterSourceOutput(unchainedForMembers, static (productionContext, diagnostic) =>
+            productionContext.ReportDiagnostic(diagnostic));
+
         var allInvocations = mapInvocations.Collect().Combine(profileInvocations.Collect());
         var combined = context.CompilationProvider.Combine(allInvocations);
 
@@ -303,7 +313,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             destinationType: NormalizeTypeForPair(methodSymbol.TypeArguments[1]),
             invocationLocation: invocation.GetLocation(),
             bothWays: false,
-            forMembers: CollectForMemberChain(invocation));
+            forMembers: CollectForMemberChain(invocation, syntaxContext.SemanticModel, cancellationToken));
     }
 
     private static bool IsCandidateInvocation(SyntaxNode node)
@@ -715,8 +725,19 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         // The verbatim source expression is emitted directly into the generated method body.
         foreach (var forMember in pair.ForMembers)
         {
+            if (forMember.Error is not null || forMember.SourceExpression is null)
+            {
+                report(Diagnostic.Create(
+                    ForMemberNotSupportedDescriptor,
+                    forMember.Location,
+                    forMember.DestinationPropertyName,
+                    forMember.Error ?? "the resolver could not be extracted"));
+                hasErrors = true;
+                continue;
+            }
+
             var destProp = GetAllProperties(pair.DestinationType)
-                .FirstOrDefault(p => !p.IsStatic
+                .FirstOrDefault(p => !p.IsStatic && !p.IsIndexer
                     && string.Equals(p.Name, forMember.DestinationPropertyName, StringComparison.Ordinal));
 
             if (destProp is null)
@@ -726,7 +747,18 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             if (destinationMappedNames.Contains(destProp.Name))
                 continue;
 
-            var isInitOnly = destProp.SetMethod?.IsInitOnly == true;
+            if (destProp.SetMethod is null || destProp.SetMethod.DeclaredAccessibility != Accessibility.Public)
+            {
+                report(Diagnostic.Create(
+                    ForMemberNotSupportedDescriptor,
+                    forMember.Location,
+                    forMember.DestinationPropertyName,
+                    $"'{pair.DestinationType.ToDisplayString()}.{destProp.Name}' has no public setter or init accessor"));
+                hasErrors = true;
+                continue;
+            }
+
+            var isInitOnly = destProp.SetMethod.IsInitOnly;
             assignments.Add(new PropertyAssignment(destProp.Name, forMember.SourceExpression, isInitOnly, excludeFromProjection: true));
             destinationMappedNames.Add(destProp.Name);
         }
@@ -2595,7 +2627,7 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
             _forMembers ??= new List<ForMemberInfo>();
             foreach (var fm in additional)
             {
-                if (!_forMembers.Exists(x => string.Equals(x.DestinationPropertyName, fm.DestinationPropertyName, System.StringComparison.OrdinalIgnoreCase)))
+                if (!_forMembers.Exists(x => string.Equals(x.DestinationPropertyName, fm.DestinationPropertyName, System.StringComparison.Ordinal)))
                     _forMembers.Add(fm);
             }
         }
@@ -2646,25 +2678,6 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
         public IPropertySymbol Property { get; }
 
         public INamedTypeSymbol? ConverterType { get; }
-    }
-
-    /// <summary>A custom ForMember override declared in a <see cref="MappSharkProfile"/> constructor.</summary>
-    private readonly struct ForMemberInfo
-    {
-        public ForMemberInfo(string destinationPropertyName, string sourceExpression)
-        {
-            DestinationPropertyName = destinationPropertyName;
-            SourceExpression = sourceExpression;
-        }
-
-        /// <summary>Name of the destination property this override maps into.</summary>
-        public string DestinationPropertyName { get; }
-
-        /// <summary>
-        /// The source expression extracted verbatim from the resolver lambda body,
-        /// with the lambda parameter renamed to <c>source</c> to match the generated method signature.
-        /// </summary>
-        public string SourceExpression { get; }
     }
 
     private readonly struct PropertyAssignment
@@ -2745,97 +2758,5 @@ public sealed class IndexedMapSourceGenerator : IIncrementalGenerator
 
         /// <summary>Expression using "source." prefix, safe for expression trees (no delegate calls).</summary>
         public string ValueExpression { get; }
-    }
-
-    // ─── ForMember helpers ──────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Walks up the parent chain of a <c>CreateMap&lt;TSource, TDest&gt;()</c> invocation
-    /// and collects any chained <c>.ForMember(...)</c> calls.
-    /// </summary>
-    private static ImmutableArray<ForMemberInfo> CollectForMemberChain(InvocationExpressionSyntax createMapInvocation)
-    {
-        var builder = ImmutableArray.CreateBuilder<ForMemberInfo>();
-
-        // The CreateMap() invocation is the innermost expression. Walk up its parent nodes looking
-        // for MemberAccess("ForMember") → InvocationExpression pairs.
-        SyntaxNode? current = createMapInvocation.Parent;
-        while (current is MemberAccessExpressionSyntax memberAccess
-            && memberAccess.Name.Identifier.ValueText == "ForMember"
-            && memberAccess.Parent is InvocationExpressionSyntax forMemberInvocation
-            && forMemberInvocation.ArgumentList.Arguments.Count == 2)
-        {
-            if (TryExtractForMemberInfo(forMemberInvocation, out var info))
-                builder.Add(info);
-
-            current = forMemberInvocation.Parent;
-        }
-
-        return builder.ToImmutable();
-    }
-
-    /// <summary>
-    /// Extracts a <see cref="ForMemberInfo"/> from a <c>ForMember(dest =&gt; dest.Prop, src =&gt; expr)</c>
-    /// invocation. Returns false if the syntax does not match the expected pattern.
-    /// </summary>
-    private static bool TryExtractForMemberInfo(InvocationExpressionSyntax forMemberInvocation, out ForMemberInfo info)
-    {
-        info = default;
-
-        var args = forMemberInvocation.ArgumentList.Arguments;
-        if (args.Count != 2)
-            return false;
-
-        // First arg: dest => dest.PropertyName
-        if (args[0].Expression is not SimpleLambdaExpressionSyntax destLambda)
-            return false;
-
-        if (destLambda.Body is not MemberAccessExpressionSyntax destMemberAccess)
-            return false;
-
-        var destPropertyName = destMemberAccess.Name.Identifier.ValueText;
-        if (string.IsNullOrEmpty(destPropertyName))
-            return false;
-
-        // Second arg: src => <expr>
-        if (args[1].Expression is not SimpleLambdaExpressionSyntax srcLambda)
-            return false;
-
-        var paramName = srcLambda.Parameter.Identifier.ValueText;
-        var bodyNode = srcLambda.Body;
-
-        // Rename the lambda parameter to "source" so the emitted expression matches the generated method signature.
-        SyntaxNode renamed = string.Equals(paramName, "source", StringComparison.Ordinal)
-            ? bodyNode
-            : new IdentifierRenamer(paramName, "source").Visit(bodyNode)!;
-
-        var sourceExpression = renamed.ToFullString().Trim();
-
-        info = new ForMemberInfo(destPropertyName, sourceExpression);
-        return true;
-    }
-
-    /// <summary>Renames all <see cref="IdentifierNameSyntax"/> nodes with a given text to a new name.</summary>
-    private sealed class IdentifierRenamer : CSharpSyntaxRewriter
-    {
-        private readonly string _oldName;
-        private readonly string _newName;
-
-        public IdentifierRenamer(string oldName, string newName)
-        {
-            _oldName = oldName;
-            _newName = newName;
-        }
-
-        public override SyntaxNode VisitIdentifierName(IdentifierNameSyntax node)
-        {
-            if (node.Identifier.ValueText == _oldName)
-            {
-                return node.WithIdentifier(
-                    SyntaxFactory.Identifier(_newName).WithTriviaFrom(node.Identifier));
-            }
-
-            return node;
-        }
     }
 }

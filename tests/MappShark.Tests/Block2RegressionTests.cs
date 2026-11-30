@@ -21,6 +21,43 @@ public sealed class BulkItemDto
     public string Name { get; set; } = string.Empty;
 }
 
+public enum TicketPriority { Low, High }
+
+public sealed class Ticket
+{
+    public string Title { get; set; } = string.Empty;
+    public TicketPriority Priority { get; set; }
+}
+
+public sealed class TicketDto
+{
+    public string Title { get; set; } = string.Empty;
+    public bool IsUrgent { get; set; }
+    public string Slug { get; set; } = string.Empty;
+}
+
+public static class TicketTextExtensions
+{
+    public static string ToSlug(this string value) => value.Trim().ToLowerInvariant().Replace(' ', '-');
+}
+
+// The generated resolver lives in namespace MappShark.Generated, where neither TicketPriority nor the
+// ToSlug extension are in scope: this profile only compiles if ForMember resolvers are fully qualified.
+public sealed class TicketMappingProfile : MappSharkProfile
+{
+    public const string SlugPrefix = "t-";
+
+    public TicketMappingProfile()
+    {
+        CreateMap<Ticket, TicketDto>()
+            .ForMember(d => d.IsUrgent, (Ticket t) => t.Priority == TicketPriority.High)
+            .ForMember(d => d.Slug, t =>
+            {
+                return SlugPrefix + t.Title.ToSlug();
+            });
+    }
+}
+
 /// <summary>
 /// Regression tests for block 2: generator entry points, name-based mismatches, ForMember,
 /// dot-path null safety and the reflection fallback.
@@ -128,5 +165,85 @@ public static class Usage { public static DestinationModel Map(SourceModel s) =>
         Assert.Empty(result.GeneratorDiagnostics.Where(d => d.Severity == DiagnosticSeverity.Error));
         Assert.DoesNotContain("global::Line, global::LineDto", result.GeneratedSource);
         Assert.Empty(result.OutputErrors);
+    }
+
+    // ── 8. ForMember ─────────────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void ForMember_WithConsumerTypesExtensionsAndConstants_IsGenerated()
+    {
+        var dto = Mapper.Map<Ticket, TicketDto>(new Ticket { Title = " Disk Full ", Priority = TicketPriority.High });
+
+        Assert.True(MapperRegistry.TryGetMapper<Ticket, TicketDto>(out _));
+        Assert.True(dto.IsUrgent);
+        Assert.Equal("t-disk-full", dto.Slug);
+        Assert.Equal(" Disk Full ", dto.Title);
+    }
+
+    private const string ForMemberModels = @"
+namespace App.Models
+{
+    public enum Kind { A, B }
+    public sealed class Src { public int Id { get; set; } public Kind K { get; set; } public string First { get; set; } = """"; public int x { get; set; } }
+    public sealed class Dst { public int Id { get; set; } public bool IsA { get; set; } public string Display { get; set; } = """"; public int Y { get; set; } public string ReadOnly { get; } = """"; }
+}
+namespace App.Text
+{
+    public static class TextExtensions { public static string Shout(this string value) => value.ToUpperInvariant() + ""!""; }
+}
+";
+
+    private static GeneratorResult RunProfile(string profileBody, string extraMembers = "")
+        => GeneratorHarness.Run(ForMemberModels + $@"
+namespace App.Profiles
+{{
+    using App.Models;
+    using App.Text;
+    using MappShark;
+
+    public sealed class P : MappSharkProfile
+    {{
+        {extraMembers}
+        public P()
+        {{
+            {profileBody}
+        }}
+    }}
+}}
+");
+
+    [Theory]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.IsA, s => s.K == Kind.A);", "global::App.Models.Kind.A")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => s.First.Shout());", "global::App.Text.TextExtensions.Shout(source.First)")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, (Src s) => s.First + \"!\");", "destination.Display = (source.First + \"!\")")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => { return s.First; });", "destination.Display = (source.First)")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Y, x => x.x);", "destination.Y = (source.x)")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => Prefix + s.First);", "global::App.Profiles.P.Prefix + source.First")]
+    public void ForMember_SupportedForms_GenerateCompilableCode(string profileBody, string expectedFragment)
+    {
+        var result = RunProfile(profileBody, extraMembers: "public const string Prefix = \"p\";");
+
+        Assert.Empty(result.GeneratorDiagnostics.Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.Contains(expectedFragment, result.GeneratedSource);
+        Assert.Empty(result.OutputErrors);
+    }
+
+    [Theory]
+    [InlineData("var suffix = \"!\"; CreateMap<Src, Dst>().ForMember(d => d.Display, s => s.First + suffix);", "", "captures 'suffix'")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => s.First + _suffix);", "private readonly string _suffix = \"!\";", "instance member")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => this._suffix);", "private readonly string _suffix = \"!\";", "'this'")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => Decorate(s.First));", "private static string Decorate(string v) => v;", "not accessible")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, Resolve);", "private static string Resolve(Src s) => s.First;", "must be a lambda")]
+    [InlineData("var map = CreateMap<Src, Dst>(); map.ForMember(d => d.Display, s => s.First);", "", "chained directly to CreateMap")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.ReadOnly, s => s.First);", "", "no public setter")]
+    [InlineData("CreateMap<Src, Dst>().ForMember(d => d.Display, s => s.First.Select(source => source).First().ToString());", "", "conflicts with the generated mapper parameter")]
+    public void ForMember_UnsupportedForms_ReportMsp020InsteadOfBrokenOrMissingCode(string profileBody, string extraMembers, string expectedReason)
+    {
+        var result = RunProfile(profileBody, extraMembers);
+
+        var error = Assert.Single(result.Errors("MSP020"));
+        Assert.Contains(expectedReason, error.GetMessage());
+        // The pair is not generated with a missing or uncompilable member; no CS errors leak from generated code.
+        Assert.DoesNotContain(result.OutputErrors, d => d.Location.SourceTree?.FilePath.EndsWith(".g.cs", StringComparison.Ordinal) == true);
     }
 }

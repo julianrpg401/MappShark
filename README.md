@@ -601,7 +601,20 @@ public class PostMappingProfile : MappSharkProfile
 }
 ```
 
-The resolver lambda body is emitted verbatim into the generated mapper method — there is no runtime delegate invocation overhead on the hot path.
+The resolver lambda body is emitted into the generated mapper method — there is no runtime delegate invocation overhead on the hot path. Before emitting it, the generator fully qualifies the types, namespaces and static members it uses and rewrites extension method calls to their static form, so resolvers can freely use your own enums, helpers and extension methods.
+
+#### Resolver rules
+
+| Supported | Not supported (build error `MSP020`) |
+|---|---|
+| `src => expr`, `(Src src) => expr`, `src => { return expr; }` | Method groups or delegate variables as the resolver |
+| Members of the source parameter, nested lambdas, LINQ | Captured local variables or constructor parameters |
+| Types, enum values, `const` and `static` members that are `public` or `internal` | Instance members of the profile, `this`, `base` |
+| Extension methods (invoked with `.`) | `private` / `protected` members or types |
+| | `ForMember` not chained directly to `CreateMap<,>()` (e.g. `var map = CreateMap<A, B>(); map.ForMember(...)`) |
+| | Destination properties without a public setter or `init` accessor |
+
+Unsupported resolvers used to be silently ignored or to produce generated code that did not compile; they are now reported at the `ForMember` call.
 
 ### Registering ForMember for the Reflection Fallback Path
 
@@ -711,6 +724,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP017` | Error | A segment of a `[MapFrom]` dot-path cannot be resolved to a readable public property on the preceding type |
 | `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
 | `MSP019` | Warning | A same-name property is not mapped because the types are incompatible (it keeps its default value) |
+| `MSP020` | Error | A `ForMember` override cannot be generated (captured variable, instance or private member, not chained to `CreateMap`, no setter…) |
 
 ---
 
