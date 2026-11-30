@@ -4,9 +4,10 @@
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/MappShark.Generator/MappShark.Generator.csproj" />
+    <Project Path="src/MappShark/MappShark.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/MappShark.Consumer.NetStandard/MappShark.Consumer.NetStandard.csproj" />
     <Project Path="tests/MappShark.Tests/MappShark.Tests.csproj" />
   </Folder>
-  <Project Path="MappShark.csproj" />
 </Solution>

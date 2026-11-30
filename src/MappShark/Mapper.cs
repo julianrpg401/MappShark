@@ -10,6 +10,27 @@ namespace MappShark;
 /// </summary>
 public static class Mapper
 {
+    private static int _maxDepth = 64;
+
+    /// <summary>
+    /// Maximum nesting depth of recursive mappings (types that contain themselves, directly or indirectly,
+    /// such as <c>Category.Parent</c> or <c>Order.Customer.Orders</c>). Exceeding it throws
+    /// <see cref="InvalidOperationException"/>, which protects against cyclic object graphs that would otherwise
+    /// end the process with a <see cref="StackOverflowException"/>. Default: 64. Applies to all threads.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is less than 1.</exception>
+    public static int MaxDepth
+    {
+        get => System.Threading.Volatile.Read(ref _maxDepth);
+        set
+        {
+            if (value < 1)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "MaxDepth must be at least 1.");
+
+            System.Threading.Volatile.Write(ref _maxDepth, value);
+        }
+    }
+
     /// <summary>
     /// Maps an object from <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.
     /// Only properties annotated with <see cref="MapIndexAttribute"/> are considered (non-indexed properties
@@ -75,8 +96,9 @@ public static class Mapper
     /// Properties with <see cref="MapConverterAttribute"/> are excluded from projections.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when no generated projection is available for the pair and strict mode is enabled,
-    /// or when strict mode is off but no generated projection exists.
+    /// Thrown when no generated projection exists for the pair: the source generator is not running
+    /// (e.g. C# &lt; 9, diagnostic MSP018), the pair could not be generated (see the MSP build diagnostics),
+    /// or the destination is a positional record (not supported in projections).
     /// </exception>
     public static Expression<Func<TSource, TDestination>> Projection<TSource, TDestination>()
         where TDestination : new()
@@ -88,7 +110,8 @@ public static class Mapper
 
         throw new InvalidOperationException(
             $"No generated projection was found for '{typeof(TSource).FullName}' -> '{typeof(TDestination).FullName}'. " +
-            "Ensure Mapper.Map<TSource, TDestination>() or Mapper.BothWays<TSource, TDestination>() is called somewhere in the project so the source generator produces a projection.");
+            "Projections are produced at compile time by the MappShark source generator: check that it runs in this project (C# 9 or later, see MSP018), " +
+            "that the pair has no MSP build errors, and that the destination is not a positional record.");
     }
 
     /// <summary>
@@ -101,12 +124,19 @@ public static class Mapper
     /// and this method is not required for the generated mapping path. It is only needed to activate the
     /// reflection-based fallback path (e.g. in test projects that reference the library without the generator,
     /// or for mapping pairs not yet covered by the generator).
+    /// <para>Calling it more than once for the same profile has no effect.</para>
     /// </remarks>
     /// <typeparam name="TProfile">A concrete <see cref="MappSharkProfile"/> subclass with a public parameterless constructor.</typeparam>
     public static void UseProfile<TProfile>() where TProfile : MappSharkProfile, new()
     {
+        // Idempotent: repeated calls (e.g. from a constructor that runs per request) do nothing.
+        if (Internal.ProfileMappingRegistry.IsProfileApplied(typeof(TProfile)))
+            return;
+
         // Constructing the profile executes CreateMap / ForMember calls, which register
-        // delegates in ProfileMappingRegistry via MapConfiguration.ForMember.
+        // delegates in ProfileMappingRegistry via MapConfiguration.ForMember. Registration is keyed by
+        // destination property, so a concurrent duplicate construction cannot create duplicates either.
         _ = new TProfile();
+        Internal.ProfileMappingRegistry.MarkProfileApplied(typeof(TProfile));
     }
 }

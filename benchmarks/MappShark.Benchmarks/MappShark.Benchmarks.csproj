@@ -15,8 +15,20 @@
     <PackageReference Include="Riok.Mapperly" Version="4.3.1" />
   </ItemGroup>
 
+  <!--
+    AutoMapper 13.x has known recursion DoS advisories that are only fixed in 15.1.4+ / 16.3.0+, which are
+    commercially licensed (Dependabot ignores AutoMapper >= 15). This project is a local benchmark harness:
+    it is never packed or shipped and only maps its own in-process benchmark models, so the advisories do not
+    apply. Revisit if the benchmarks ever map untrusted input or AutoMapper is upgraded.
+  -->
   <ItemGroup>
-    <ProjectReference Include="..\..\MappShark.csproj" />
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-6vhm-j9h7-f9gh" />
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-gpwp-5797-mjff" />
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-rvv3-g6hj-g44x" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MappShark\MappShark.csproj" />
     <ProjectReference Include="..\..\src\MappShark.Generator\MappShark.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false"

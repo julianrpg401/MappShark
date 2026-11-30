@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Reflection;
 
 namespace MappShark.Internal;
 
@@ -11,21 +11,19 @@ namespace MappShark.Internal;
 /// </summary>
 internal static class ProfileMappingRegistry
 {
-    private static readonly object Lock = new();
+    private static readonly object WriteLock = new();
 
-    // Key: (TSource, TDest). Value: list of (property name, untyped resolver) in registration order.
-    private static readonly Dictionary<TypePairKey, List<ProfileOverride>> Overrides = new();
+    // Key: (TSource, TDest). Value: immutable snapshot (copy-on-write) with one entry per destination property.
+    // Readers never lock and never observe an array that is being modified.
+    private static readonly ConcurrentDictionary<TypePairKey, ProfileOverride[]> Overrides = new();
 
-    private static volatile int _version;
-
-    /// <summary>
-    /// Incremented on every <see cref="Register{TSource,TDest,TMember}"/> call.
-    /// Used by <see cref="ReflectionMapperFactory{TSource,TDestination}"/> to detect stale caches.
-    /// </summary>
-    internal static int Version => _version;
+    // Profile types already applied through Mapper.UseProfile<TProfile>().
+    private static readonly ConcurrentDictionary<Type, bool> AppliedProfiles = new();
 
     /// <summary>
     /// Registers a ForMember override. Called by <see cref="MapConfiguration{TSource,TDestination}.ForMember{TMember}"/>.
+    /// Registering the same destination property again replaces the previous resolver, so constructing a profile
+    /// several times (repeated <c>UseProfile</c> calls, DI creating it per scope) never accumulates duplicates.
     /// </summary>
     internal static void Register<TSource, TDest, TMember>(string propertyName, Func<TSource, TMember> resolver)
     {
@@ -33,33 +31,40 @@ internal static class ProfileMappingRegistry
             throw new ArgumentException("Property name must not be null or empty.", nameof(propertyName));
 
         var key = new TypePairKey(typeof(TSource), typeof(TDest));
-        Func<object, object?> untyped = src => resolver((TSource)src);
+        var entry = new ProfileOverride(propertyName, src => resolver((TSource)src));
 
-        lock (Lock)
+        lock (WriteLock)
         {
-            if (!Overrides.TryGetValue(key, out var list))
+            var current = Overrides.TryGetValue(key, out var existing) ? existing : Array.Empty<ProfileOverride>();
+            var index = Array.FindIndex(current, o => string.Equals(o.PropertyName, propertyName, StringComparison.Ordinal));
+
+            ProfileOverride[] updated;
+            if (index >= 0)
             {
-                list = new List<ProfileOverride>();
-                Overrides[key] = list;
+                updated = (ProfileOverride[])current.Clone();
+                updated[index] = entry;
+            }
+            else
+            {
+                updated = new ProfileOverride[current.Length + 1];
+                Array.Copy(current, updated, current.Length);
+                updated[current.Length] = entry;
             }
 
-            list.Add(new ProfileOverride(propertyName, untyped));
+            Overrides[key] = updated;
         }
-
-        // Increment after releasing the lock so readers see a consistent version bump.
-        System.Threading.Interlocked.Increment(ref _version);
     }
 
     /// <summary>
-    /// Returns the registered ForMember overrides for the given pair, or <c>null</c> if none.
+    /// Returns the registered ForMember overrides for the given pair (an immutable snapshot), or <c>null</c> if none.
     /// </summary>
     internal static IReadOnlyList<ProfileOverride>? GetOverrides(Type source, Type dest)
-    {
-        lock (Lock)
-        {
-            return Overrides.TryGetValue(new TypePairKey(source, dest), out var list) ? list : null;
-        }
-    }
+        => Overrides.TryGetValue(new TypePairKey(source, dest), out var snapshot) ? snapshot : null;
+
+    /// <summary>True when <paramref name="profileType"/> was already applied by <c>Mapper.UseProfile</c>.</summary>
+    internal static bool IsProfileApplied(Type profileType) => AppliedProfiles.ContainsKey(profileType);
+
+    internal static void MarkProfileApplied(Type profileType) => AppliedProfiles.TryAdd(profileType, true);
 
     private readonly struct TypePairKey : IEquatable<TypePairKey>
     {

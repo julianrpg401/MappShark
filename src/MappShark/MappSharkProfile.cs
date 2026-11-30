@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-
 namespace MappShark;
 
 /// <summary>
@@ -25,20 +22,10 @@ namespace MappShark;
 /// </example>
 public abstract class MappSharkProfile
 {
-    private readonly List<(Type Source, Type Destination)> _maps = new();
-
     /// <summary>
     /// Registers a mapping pair for source generator discovery and returns a fluent configuration
     /// builder for chaining <see cref="IMapConfiguration{TSource,TDestination}.ForMember{TMember}"/> overrides.
     /// </summary>
     protected IMapConfiguration<TSource, TDestination> CreateMap<TSource, TDestination>()
-    {
-        _maps.Add((typeof(TSource), typeof(TDestination)));
-        return new MapConfiguration<TSource, TDestination>();
-    }
-
-    /// <summary>
-    /// Returns all registered mapping pairs (used by the runtime for reflection fallback registration).
-    /// </summary>
-    internal IReadOnlyList<(Type Source, Type Destination)> Maps => _maps;
+        => new MapConfiguration<TSource, TDestination>();
 }

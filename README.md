@@ -4,6 +4,7 @@
 
 MappShark generates plain C# mapping code at **compile time**. There is no reflection on the hot path, no warm-up cost, and no runtime configuration exceptions — mapping errors become **build errors**.
 
+[![CI](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/julianrpg401/MappShark/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/MappShark.svg)](https://www.nuget.org/packages/MappShark)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -48,6 +49,7 @@ The table below scores MappShark against the most popular .NET object-mapping li
    - [Name-Based Fallback](#2-name-based-fallback)
    - [Name Override Attributes](#3-name-override-attributes-mapfrom--mapto)
      - [Dot-Path Notation](#dot-path-notation-nested-property-access)
+   - [Ignoring Properties](#4-ignoring-properties-mapignore)
 5. [Records and Init-Only Properties](#records-and-init-only-properties)
 6. [Nested Objects](#nested-objects)
 7. [Collections](#collections)
@@ -61,6 +63,8 @@ The table below scores MappShark against the most popular .NET object-mapping li
 15. [Build-Time Diagnostics](#build-time-diagnostics)
 16. [API Reference](#api-reference)
 17. [Targets & Compatibility](#targets--compatibility)
+18. [Security Considerations](#security-considerations)
+19. [Contributing & Releases](#contributing--releases)
 
 ---
 
@@ -71,6 +75,8 @@ dotnet add package MappShark
 ```
 
 Requires **.NET Standard 2.0** or **.NET 8+**. The source generator is included in the package — no additional setup is needed.
+
+> **.NET Standard 2.0 / .NET Framework projects:** generated mappers need **C# 9 or later**. These targets default to C# 7.3, so add `<LangVersion>9.0</LangVersion>` (or `latest`) to the project. Below C# 9 the generator reports warning `MSP018` and every mapping uses the reflection fallback.
 
 ---
 
@@ -125,6 +131,8 @@ At runtime, `Mapper.Map` resolves to this method via a cached static delegate. *
 
 For `init`-only properties and records, object-initializer or constructor-call syntax is emitted instead — the only valid way to assign those members after construction.
 
+A type pair is registered for generation by any of these calls: `Mapper.Map`, `Mapper.MapMany`, `Mapper.BothWays` (both directions), `Mapper.Projection`, or `CreateMap` in a [profile](#organizing-mappings-with-profiles). Nested pairs are discovered automatically. Pairs that cannot be generated (private types, generic type parameters, C# < 9) use the reflection fallback; see [Strict Generated Mode](#strict-generated-mode) to forbid it.
+
 ---
 
 ## Mapping Strategies
@@ -172,6 +180,19 @@ var dto = Mapper.Map<ProductEntity, ProductDto>(entity);
 ```
 
 `[MapIndex]` always takes priority. Name-based mapping only applies to properties that carry no index annotation on either side.
+
+#### Type compatibility
+
+| Source → Destination | Behavior |
+|---|---|
+| Implicit conversion (`int → long`, `T → T?`, derived → base) | Direct assignment |
+| `T? → T` (e.g. `int? → int`, `int? → long`) | `GetValueOrDefault()`: `null` becomes `default(T)`. Also applied to collection elements and dictionary values, and translatable by EF Core in projections |
+| User-defined class/struct → class/struct | Nested mapper (see [Nested Objects](#nested-objects)) |
+| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically.** Same-name properties are skipped with warning `MSP019`; with `[MapIndex]`, `[MapFrom]` or `[MapTo]` it is error `MSP004`. Use a `[MapConverter]` or `ForMember` |
+
+Primitives, enums, `Nullable<T>` and types from the `System` namespace (`DateTime`, `Guid`, `TimeSpan`, …) are never treated as nested objects, so they are never silently mapped to an empty default value.
+
+The reflection fallback applies the same rules, including implicit numeric widening (`int → long`, `float → double`, …) and user-defined `implicit` operators, so a pair maps identically whether or not its mapper was generated.
 
 > **Available since v1.0.0**
 
@@ -276,17 +297,24 @@ var dto = Mapper.Map<PostEntity, PostDto>(entity);
 // dto.AuthorEmail    == entity.Author.Contact.Email
 ```
 
-The source generator emits the path verbatim into the produced code:
+The source generator emits a null-safe property chain into the produced code:
 
 ```csharp
-private static PostDto MapPair_0(PostEntity source) =>
-    new PostDto
-    {
-        Id             = source.Id,
-        AuthorUserName = source.Author.UserName,
-        AuthorEmail    = source.Author.Contact.Email,
-    };
+private static PostDto MapPair_0(PostEntity source)
+{
+    var destination = new PostDto();
+    destination.Id             = source.Id;
+    destination.AuthorUserName = source.Author?.UserName!;
+    destination.AuthorEmail    = source.Author?.Contact?.Email!;
+    return destination;
+}
 ```
+
+**Null handling:** if any intermediate object is `null`, the destination receives `null`, or `default` for a non-nullable value type (`[MapFrom("Author.Age")] int AuthorAge` becomes `0`). The reflection fallback behaves the same way.
+
+**Types:** the final value must be assignable to the destination property, or be `T?` for a `T` destination. Anything else (including nested objects or collections at the end of the path) is build error `MSP004`; use `ForMember` for those.
+
+**Projections:** dot-paths are included in `Mapper.Projection` as plain member access (`source.Author.UserName`), which EF Core translates to a join. Value types reached through a nullable navigation are cast to `T?`, so a missing related row maps to `null` / `default` instead of failing to materialize.
 
 Dot-paths also work on **positional record parameters**:
 
@@ -303,6 +331,31 @@ The reflection fallback resolves the property chain at runtime, so dot-paths wor
 > If any segment cannot be resolved to a readable public property on the preceding type, build error `MSP017` is reported.
 
 > **Available since v2.1.0**
+
+### 4. Ignoring Properties (`[MapIgnore]`)
+
+A property marked with `[MapIgnore]` never takes part in automatic mapping: it is **not written** when its type is the destination and **not read** when its type is the source, whatever the name matches, `[MapFrom]`, `[MapTo]` or `[MapIndex]` would otherwise do.
+
+```csharp
+public class UserEntity
+{
+    public string Email { get; set; } = string.Empty;
+
+    [MapIgnore] public bool IsAdmin { get; set; }                        // never set from a request DTO
+    [MapIgnore] public string PasswordHash { get; set; } = string.Empty; // never copied into a response DTO
+}
+
+var user = Mapper.Map<SignUpRequest, UserEntity>(request); // user.IsAdmin stays false
+var dto  = Mapper.Map<UserEntity, UserDto>(user);           // dto.PasswordHash is not populated
+```
+
+- **Over-posting protection:** name-based mapping copies every same-name property. When a request model is mapped onto an entity, mark the members clients must never set (roles, flags, audit fields, keys) with `[MapIgnore]`.
+- It also silences warning `MSP019` for a same-name property with an incompatible type.
+- On a positional record parameter, the constructor receives `default` for it.
+- An explicit mapping that contradicts it is build error `MSP021`: `[MapIndex]` on the same property, a `[MapFrom]` / `[MapTo]` (or dot-path segment) that references it, or a `ForMember` that targets it. A `ForMember` resolver can still **read** an ignored source property explicitly (e.g. `src => src.Id`), which is the way to map it in one direction only.
+- Applied by both the generated mappers and the reflection fallback, and excluded from projections.
+
+> **Available since v3.0.0**
 
 ---
 
@@ -385,6 +438,8 @@ var dto = Mapper.Map<UserEntity, RegisterUserResponseDto>(entity);
 // dto.VerificationRequired == false  ← set it afterward as needed
 ```
 
+Orphan and `[MapIgnore]` parameters are handled by the generated mapper itself (`VerificationRequired: default!`); they no longer push the pair to the reflection fallback. Properties declared in the record body (`{ get; init; }`) are assigned in an object initializer after the constructor call.
+
 > **Available since v1.0.0.** Orphan parameter fix in reflection fallback: **v1.0.2**.
 
 ---
@@ -414,7 +469,25 @@ var dto = Mapper.Map<OrderEntity, OrderDto>(order);
 
 The generator discovers `CustomerEntity → CustomerDto` and `OrderLineEntity → OrderLineDto` automatically and generates optimized code for each pair.
 
-> **Available since v1.0.0**
+### Recursive types and cyclic graphs
+
+Self-referencing and mutually-referencing types (`Category.Parent`, `Order.Customer.Orders`) are mapped recursively. MappShark does **not** track object identity, so an object graph that contains a **cycle** (an order whose customer lists that same order) would recurse forever. Instead of ending the process with a `StackOverflowException`, recursion is limited by `Mapper.MaxDepth` (default **64**) and exceeding it throws a catchable `InvalidOperationException`:
+
+```csharp
+// Break the cycle in the model you map to (or from):
+public class CustomerDto
+{
+    public string Name { get; set; } = string.Empty;
+    [MapIgnore] public List<OrderDto> Orders { get; set; } = new(); // back-reference not mapped
+}
+
+// Or allow legitimately deep (acyclic) graphs:
+Mapper.MaxDepth = 256;
+```
+
+The guard is only emitted for type pairs that can reach themselves through nested mappings; models without recursion pay no runtime cost. The reflection fallback applies the same limit.
+
+> **Available since v1.0.0** (`Mapper.MaxDepth` since v3.0.0)
 
 ---
 
@@ -584,7 +657,20 @@ public class PostMappingProfile : MappSharkProfile
 }
 ```
 
-The resolver lambda body is emitted verbatim into the generated mapper method — there is no runtime delegate invocation overhead on the hot path.
+The resolver lambda body is emitted into the generated mapper method — there is no runtime delegate invocation overhead on the hot path. Before emitting it, the generator fully qualifies the types, namespaces and static members it uses and rewrites extension method calls to their static form, so resolvers can freely use your own enums, helpers and extension methods.
+
+#### Resolver rules
+
+| Supported | Not supported (build error `MSP020`) |
+|---|---|
+| `src => expr`, `(Src src) => expr`, `src => { return expr; }` | Method groups or delegate variables as the resolver |
+| Members of the source parameter, nested lambdas, LINQ | Captured local variables or constructor parameters |
+| Types, enum values, `const` and `static` members that are `public` or `internal` | Instance members of the profile, `this`, `base` |
+| Extension methods (invoked with `.`) | `private` / `protected` members or types |
+| | `ForMember` not chained directly to `CreateMap<,>()` (e.g. `var map = CreateMap<A, B>(); map.ForMember(...)`) |
+| | Destination properties without a public setter or `init` accessor |
+
+Unsupported resolvers used to be silently ignored or to produce generated code that did not compile; they are now reported at the `ForMember` call.
 
 ### Registering ForMember for the Reflection Fallback Path
 
@@ -599,7 +685,7 @@ Mapper.UseProfile<PostMappingProfile>();
 
 > **Note:** `ForMember` takes priority over name-based fallback. If a destination property is covered by both a `ForMember` override and a same-name auto-mapping, `ForMember` wins.
 
-> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` / `Mapper.ProjectMany()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
+> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
 
 > **Available since v2.0.0**
 
@@ -638,6 +724,18 @@ No EF Core package is required by MappShark itself — `System.Linq.Expressions`
 
 > **Note:** Properties with `[MapConverter]` and dictionary properties are excluded from projections (`MSP013`). Positional records are not supported in projections.
 
+### Recursive types
+
+Expression trees cannot be recursive, so self-referencing (`Category.Parent : Category`) and mutually-referencing types (`Employee.Team.Lead : Employee`) are expanded **one level deep**: a member that would re-enter a type pair already being projected is set to `default` (`null` for references).
+
+```csharp
+// Category → CategoryDto projection:
+//   dto.Parent        → projected
+//   dto.Parent.Parent → null (recursion truncated)
+```
+
+`Mapper.Map` is not affected and follows the whole object graph (see [Recursive types and cyclic graphs](#recursive-types-and-cyclic-graphs)).
+
 > **Available since v1.0.0**
 
 ---
@@ -666,7 +764,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP001` | Error | Duplicate `[MapIndex]` on source type |
 | `MSP002` | Error | Duplicate `[MapIndex]` on destination type |
 | `MSP003` | Error | Destination index has no matching source index |
-| `MSP004` | Error | Source and destination indexed properties are type-incompatible |
+| `MSP004` | Error | Properties mapped explicitly (`[MapIndex]`, `[MapFrom]`, `[MapTo]`) are type-incompatible; the message names the attribute |
 | `MSP005` | Error | Indexed source property has no public getter |
 | `MSP006` | Error | Indexed destination property has no public setter |
 | `MSP007` | Error | `[MapIndex]` on a static property |
@@ -680,6 +778,10 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP015` | Error | `[MapFrom]` and `[MapIndex]` used on the same property |
 | `MSP016` | Error | `[MapTo]` and `[MapIndex]` used on the same property |
 | `MSP017` | Error | A segment of a `[MapFrom]` dot-path cannot be resolved to a readable public property on the preceding type |
+| `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
+| `MSP019` | Warning | A same-name property is not mapped because the types are incompatible (it keeps its default value) |
+| `MSP020` | Error | A `ForMember` override cannot be generated (captured variable, instance or private member, not chained to `CreateMap`, no setter…) |
+| `MSP021` | Error | A `[MapIgnore]` property is also mapped explicitly (`[MapIndex]`, `[MapFrom]`, `[MapTo]`, dot-path or `ForMember`) |
 
 ---
 
@@ -691,6 +793,8 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `Mapper.MapMany<TSource, TDest>(source)` | Maps a collection to `List<TDest>`. |
 | `Mapper.BothWays<TSource, TDest>(source)` | Maps forward and registers the reverse pair for code generation. |
 | `Mapper.Projection<TSource, TDest>()` | Returns a compile-time-generated expression for `IQueryable.Select()`. |
+| `Mapper.MaxDepth` | Maximum nesting depth of recursive mappings (default 64); exceeding it throws `InvalidOperationException`. |
+| `Mapper.UseProfile<TProfile>()` | Registers a profile's `ForMember` overrides for the reflection fallback (idempotent). |
 
 ---
 
@@ -698,11 +802,44 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 
 | Framework | Supported |
 |---|:---:|
-| .NET Standard 2.0 | ✅ |
+| .NET Standard 2.0 | ✅ (C# 9+ for generated mappers) |
 | .NET 8 | ✅ |
 | .NET 9+ | ✅ |
 | Native AOT | ✅ |
 | Blazor / MAUI | ✅ |
+
+---
+
+## Security Considerations
+
+- **Over-posting / mass assignment.** Name-based mapping copies every public property whose name and type match. When you map client input (request DTOs, form models) onto entities, mark the members clients must never set — roles, flags, ownership, keys, audit fields — with [`[MapIgnore]`](#4-ignoring-properties-mapignore), or use a dedicated input model that does not contain them. The same attribute keeps sensitive members (`PasswordHash`, tokens) out of response DTOs.
+- **Cyclic object graphs.** MappShark does not track references. A cycle is stopped by [`Mapper.MaxDepth`](#recursive-types-and-cyclic-graphs) with an `InvalidOperationException` instead of crashing the process, but the right fix is to exclude the back-reference from the mapping.
+- **Converters are shared.** A `[MapConverter]` type is instantiated once per closed generic pair and reused by every thread. Keep converters stateless (or thread-safe) and never store per-request data in them.
+- **ForMember resolvers** are compiled into your assembly by the generator; they cannot capture state (see `MSP020`). For the reflection fallback, `Mapper.UseProfile<T>()` is idempotent and re-registering a profile replaces its overrides, so it is safe to call from code that runs more than once.
+- **Reflection fallback.** Pairs that are not generated use reflection, which is slower and not trimming/AOT-safe. Enable [Strict Generated Mode](#strict-generated-mode) to make any fallback an error.
+
+---
+
+## Contributing & Releases
+
+The repository follows **GitFlow**:
+
+| Branch | Purpose |
+|---|---|
+| `develop` | Default branch; integration of finished work |
+| `feature/*`, `bugfix/*` | Created from `develop`, merged back through a pull request |
+| `release/x.y.z` | Created from `develop` to prepare a release (version bump, release notes), merged into `main` and back into `develop` |
+| `hotfix/x.y.z` | Created from `main` for urgent fixes, merged into `main` and `develop` |
+| `main` | Released code only; every release is tagged `vX.Y.Z` |
+
+Every pull request to `develop` or `main` runs the **CI** workflow: build on Linux and Windows, the test suite, and a package check that ensures the source generator is included in the `.nupkg`.
+
+Pushing a `vX.Y.Z` tag on `main` runs the **Release** workflow. It verifies that the tag matches `<Version>` in `src/MappShark/MappShark.csproj`, builds, tests, packs, publishes to nuget.org via Trusted Publishing and creates the GitHub release.
+
+```bash
+dotnet build MappShark.slnx
+dotnet test tests/MappShark.Tests/MappShark.Tests.csproj
+```
 
 ---
 

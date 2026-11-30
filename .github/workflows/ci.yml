@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-test:
+    name: Build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          # 8.0 runtime for the net8.0 test project; latest SDK to build.
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Restore
+        run: dotnet restore MappShark.slnx
+
+      # Builds every project: library, generator, tests, the netstandard2.0 consumer fixture
+      # (which only compiles if generated code is valid for .NET Standard) and the benchmarks.
+      - name: Build
+        run: dotnet build MappShark.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: >
+          dotnet test tests/MappShark.Tests/MappShark.Tests.csproj
+          --configuration Release --no-build
+          --logger trx --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.os }}
+          path: TestResults
+          if-no-files-found: ignore
+
+  pack:
+    name: Pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build-test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Pack
+        run: dotnet pack src/MappShark/MappShark.csproj --configuration Release --output artifacts
+
+      # Guards against the v2.1.1 regression: a package without the source generator silently
+      # degrades every consumer to the reflection fallback.
+      - name: Verify package contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=$(ls artifacts/MappShark.*.nupkg | grep -v '\.snupkg$')
+          contents=$(unzip -l "$package")
+          for entry in \
+            analyzers/dotnet/cs/MappShark.Generator.dll \
+            lib/netstandard2.0/MappShark.dll \
+            lib/net8.0/MappShark.dll \
+            README.md \
+            MappShark.png; do
+            if ! grep -q "$entry" <<< "$contents"; then
+              echo "::error::$entry is missing from $(basename "$package")"
+              exit 1
+            fi
+          done
+          echo "Package contents verified: $(basename "$package")"
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-package
+          path: artifacts/*
+          retention-days: 14
+
+  # Single, stable status check to require in branch protection rules.
+  ci-success:
+    name: CI succeeded
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [build-test, pack]
+    steps:
+      - name: Check job results
+        shell: bash
+        run: |
+          if [ "${{ needs.build-test.result }}" != "success" ] || [ "${{ needs.pack.result }}" != "success" ]; then
+            echo "::error::build-test=${{ needs.build-test.result }}, pack=${{ needs.pack.result }}"
+            exit 1
+          fi
