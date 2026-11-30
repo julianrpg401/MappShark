@@ -246,6 +246,11 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
                     {
                         dotConverter = chainGetter;
                     }
+                    else if (TryBuildNullableUnwrapConverter(finalType, destProp.PropertyType, out var dotUnwrap))
+                    {
+                        var chainForUnwrap = chainGetter;
+                        dotConverter = v => dotUnwrap(chainForUnwrap(v));
+                    }
                     else if (TryBuildCollectionConverter(finalType, destProp.PropertyType, out var colConv))
                     {
                         var chainForCol = chainGetter;
@@ -301,6 +306,10 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             else if (destProp.PropertyType.IsAssignableFrom(srcProp.PropertyType))
             {
                 converter = static v => v;
+            }
+            else if (TryBuildNullableUnwrapConverter(srcProp.PropertyType, destProp.PropertyType, out var unwrapConverter))
+            {
+                converter = unwrapConverter;
             }
             else
             {
@@ -475,6 +484,11 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             return static value => value;
         }
 
+        if (TryBuildNullableUnwrapConverter(sourceMemberType, destinationMemberType, out var unwrapConverter))
+        {
+            return unwrapConverter;
+        }
+
         if (TryBuildCollectionConverter(sourceMemberType, destinationMemberType, out var collectionConverter))
         {
             return collectionConverter;
@@ -558,6 +572,9 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
         if (TryGetDictionaryKeyValueTypes(sourceMemberType, out var srcKeyType, out var srcValueType)
             && TryGetDictionaryKeyValueTypes(destinationMemberType, out _, out var dstValueType))
         {
+            if (!IsElementMappable(srcValueType, dstValueType))
+                return false;
+
             var mapDictMethod = typeof(ReflectionMapperFactory<TSource, TDestination>)
                 .GetMethod(nameof(MapDictionaryCore), BindingFlags.NonPublic | BindingFlags.Static)!
                 .MakeGenericMethod(srcKeyType, srcValueType, dstValueType);
@@ -571,12 +588,28 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             return false;
         }
 
+        if (!IsElementMappable(sourceElementType, destinationElementType))
+        {
+            return false;
+        }
+
         var mapCollectionMethod = typeof(ReflectionMapperFactory<TSource, TDestination>)
             .GetMethod(nameof(MapCollectionCore), BindingFlags.NonPublic | BindingFlags.Static)!
             .MakeGenericMethod(sourceElementType, destinationElementType);
 
         converter = value => mapCollectionMethod.Invoke(obj: null, parameters: new object?[] { value, destinationMemberType })!;
         return true;
+    }
+
+    private static bool IsElementMappable(Type sourceElementType, Type destinationElementType)
+    {
+        if (destinationElementType.IsAssignableFrom(sourceElementType))
+            return true;
+
+        if (Nullable.GetUnderlyingType(sourceElementType) is { } underlying && destinationElementType.IsAssignableFrom(underlying))
+            return true;
+
+        return CanUseNestedMap(sourceElementType, destinationElementType);
     }
 
     private static object? MapCollectionCore<TSourceElement, TDestinationElement>(object? sourceCollection, Type destinationCollectionType)
@@ -644,8 +677,10 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             return default!;
         }
 
-        if (destinationType.IsAssignableFrom(sourceType))
+        if (destinationType.IsAssignableFrom(sourceType)
+            || (Nullable.GetUnderlyingType(sourceType) is { } underlying && destinationType.IsAssignableFrom(underlying)))
         {
+            // A non-null Nullable<T> boxes as T, so the cast also covers the nullable-unwrap case.
             return (TDestinationElement)(object)sourceElement;
         }
 
@@ -670,7 +705,41 @@ internal static class ReflectionMapperFactory<TSource, TDestination>
             return false;
         }
 
-        return sourceType.IsClass || sourceType.IsValueType;
+        return IsComplexMappableType(sourceType) && IsComplexMappableType(destinationType);
+    }
+
+    /// <summary>
+    /// Mirrors the source generator: only user-defined classes/structs are mapped member-by-member.
+    /// Primitives, enums, <see cref="Nullable{T}"/>, delegates, arrays and any type from the <c>System</c>
+    /// namespace (e.g. <see cref="DateTime"/>, <see cref="DateTimeOffset"/>, <see cref="Guid"/>) are excluded.
+    /// </summary>
+    private static bool IsComplexMappableType(Type type)
+    {
+        if (!(type.IsClass || type.IsValueType) || type.IsEnum || type.IsArray || type.IsPointer)
+            return false;
+
+        if (Nullable.GetUnderlyingType(type) is not null || typeof(Delegate).IsAssignableFrom(type))
+            return false;
+
+        var ns = type.Namespace;
+        return ns is null || !(ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// <c>Nullable&lt;T&gt;</c> → <c>T</c> (or anything <c>T</c> is assignable to): null becomes <c>default</c>.
+    /// </summary>
+    private static bool TryBuildNullableUnwrapConverter(Type sourceType, Type destinationType, out Func<object?, object?> converter)
+    {
+        var underlying = Nullable.GetUnderlyingType(sourceType);
+        if (underlying is null || !destinationType.IsAssignableFrom(underlying))
+        {
+            converter = null!;
+            return false;
+        }
+
+        var defaultValue = destinationType.IsValueType ? Activator.CreateInstance(destinationType) : null;
+        converter = value => value ?? defaultValue;
+        return true;
     }
 
     private static bool TryGetDictionaryKeyValueTypes(Type type, out Type keyType, out Type valueType)
