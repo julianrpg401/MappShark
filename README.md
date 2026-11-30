@@ -129,6 +129,8 @@ At runtime, `Mapper.Map` resolves to this method via a cached static delegate. *
 
 For `init`-only properties and records, object-initializer or constructor-call syntax is emitted instead — the only valid way to assign those members after construction.
 
+A type pair is registered for generation by any of these calls: `Mapper.Map`, `Mapper.MapMany`, `Mapper.BothWays` (both directions), `Mapper.Projection`, or `CreateMap` in a [profile](#organizing-mappings-with-profiles). Nested pairs are discovered automatically. Pairs that cannot be generated (private types, generic type parameters, C# < 9) use the reflection fallback; see [Strict Generated Mode](#strict-generated-mode) to forbid it.
+
 ---
 
 ## Mapping Strategies
@@ -184,9 +186,11 @@ var dto = Mapper.Map<ProductEntity, ProductDto>(entity);
 | Implicit conversion (`int → long`, `T → T?`, derived → base) | Direct assignment |
 | `T? → T` (e.g. `int? → int`, `int? → long`) | `GetValueOrDefault()`: `null` becomes `default(T)`. Also applied to collection elements and dictionary values, and translatable by EF Core in projections |
 | User-defined class/struct → class/struct | Nested mapper (see [Nested Objects](#nested-objects)) |
-| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically** (`MSP004`). Use a `[MapConverter]` or `ForMember` |
+| Explicit-only conversion (`long → int`, `DateTimeOffset → DateTime`, `double → decimal`, enum → `int`, …) | **Not mapped automatically.** Same-name properties are skipped with warning `MSP019`; with `[MapIndex]`, `[MapFrom]` or `[MapTo]` it is error `MSP004`. Use a `[MapConverter]` or `ForMember` |
 
 Primitives, enums, `Nullable<T>` and types from the `System` namespace (`DateTime`, `Guid`, `TimeSpan`, …) are never treated as nested objects, so they are never silently mapped to an empty default value.
+
+The reflection fallback applies the same rules, including implicit numeric widening (`int → long`, `float → double`, …) and user-defined `implicit` operators, so a pair maps identically whether or not its mapper was generated.
 
 > **Available since v1.0.0**
 
@@ -291,17 +295,24 @@ var dto = Mapper.Map<PostEntity, PostDto>(entity);
 // dto.AuthorEmail    == entity.Author.Contact.Email
 ```
 
-The source generator emits the path verbatim into the produced code:
+The source generator emits a null-safe property chain into the produced code:
 
 ```csharp
-private static PostDto MapPair_0(PostEntity source) =>
-    new PostDto
-    {
-        Id             = source.Id,
-        AuthorUserName = source.Author.UserName,
-        AuthorEmail    = source.Author.Contact.Email,
-    };
+private static PostDto MapPair_0(PostEntity source)
+{
+    var destination = new PostDto();
+    destination.Id             = source.Id;
+    destination.AuthorUserName = source.Author?.UserName!;
+    destination.AuthorEmail    = source.Author?.Contact?.Email!;
+    return destination;
+}
 ```
+
+**Null handling:** if any intermediate object is `null`, the destination receives `null`, or `default` for a non-nullable value type (`[MapFrom("Author.Age")] int AuthorAge` becomes `0`). The reflection fallback behaves the same way.
+
+**Types:** the final value must be assignable to the destination property, or be `T?` for a `T` destination. Anything else (including nested objects or collections at the end of the path) is build error `MSP004`; use `ForMember` for those.
+
+**Projections:** dot-paths are included in `Mapper.Projection` as plain member access (`source.Author.UserName`), which EF Core translates to a join. Value types reached through a nullable navigation are cast to `T?`, so a missing related row maps to `null` / `default` instead of failing to materialize.
 
 Dot-paths also work on **positional record parameters**:
 
@@ -599,7 +610,20 @@ public class PostMappingProfile : MappSharkProfile
 }
 ```
 
-The resolver lambda body is emitted verbatim into the generated mapper method — there is no runtime delegate invocation overhead on the hot path.
+The resolver lambda body is emitted into the generated mapper method — there is no runtime delegate invocation overhead on the hot path. Before emitting it, the generator fully qualifies the types, namespaces and static members it uses and rewrites extension method calls to their static form, so resolvers can freely use your own enums, helpers and extension methods.
+
+#### Resolver rules
+
+| Supported | Not supported (build error `MSP020`) |
+|---|---|
+| `src => expr`, `(Src src) => expr`, `src => { return expr; }` | Method groups or delegate variables as the resolver |
+| Members of the source parameter, nested lambdas, LINQ | Captured local variables or constructor parameters |
+| Types, enum values, `const` and `static` members that are `public` or `internal` | Instance members of the profile, `this`, `base` |
+| Extension methods (invoked with `.`) | `private` / `protected` members or types |
+| | `ForMember` not chained directly to `CreateMap<,>()` (e.g. `var map = CreateMap<A, B>(); map.ForMember(...)`) |
+| | Destination properties without a public setter or `init` accessor |
+
+Unsupported resolvers used to be silently ignored or to produce generated code that did not compile; they are now reported at the `ForMember` call.
 
 ### Registering ForMember for the Reflection Fallback Path
 
@@ -614,7 +638,7 @@ Mapper.UseProfile<PostMappingProfile>();
 
 > **Note:** `ForMember` takes priority over name-based fallback. If a destination property is covered by both a `ForMember` override and a same-name auto-mapping, `ForMember` wins.
 
-> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` / `Mapper.ProjectMany()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
+> **Note:** Properties mapped via `ForMember` are excluded from `Mapper.Projection()` — LINQ expression trees cannot translate arbitrary C# expressions to SQL.
 
 > **Available since v2.0.0**
 
@@ -693,7 +717,7 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP001` | Error | Duplicate `[MapIndex]` on source type |
 | `MSP002` | Error | Duplicate `[MapIndex]` on destination type |
 | `MSP003` | Error | Destination index has no matching source index |
-| `MSP004` | Error | Source and destination indexed properties are type-incompatible |
+| `MSP004` | Error | Properties mapped explicitly (`[MapIndex]`, `[MapFrom]`, `[MapTo]`) are type-incompatible; the message names the attribute |
 | `MSP005` | Error | Indexed source property has no public getter |
 | `MSP006` | Error | Indexed destination property has no public setter |
 | `MSP007` | Error | `[MapIndex]` on a static property |
@@ -708,6 +732,8 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | `MSP016` | Error | `[MapTo]` and `[MapIndex]` used on the same property |
 | `MSP017` | Error | A segment of a `[MapFrom]` dot-path cannot be resolved to a readable public property on the preceding type |
 | `MSP018` | Warning | The project compiles with C# < 9: generated mappers are disabled and the reflection fallback is used |
+| `MSP019` | Warning | A same-name property is not mapped because the types are incompatible (it keeps its default value) |
+| `MSP020` | Error | A `ForMember` override cannot be generated (captured variable, instance or private member, not chained to `CreateMap`, no setter…) |
 
 ---
 

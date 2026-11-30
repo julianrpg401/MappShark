@@ -1,10 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
-using System.IO;
 using System.Linq;
 using MappShark.Consumer.NetStandard;
-using MappShark.Generator;
 using MappShark.Internal;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -311,8 +308,6 @@ public static class Usage { public static DestinationModel Map(SourceModel s) =>
         var team = new Team { Title = "core", Lead = new StaffMember { Name = "lead", Team = new Team { Title = "other" } } };
         staff.Team = team;
 
-        // Mapper.Projection alone does not trigger generation yet; a Map call registers the pair.
-        Assert.Equal("lead", Mapper.Map<StaffMember, StaffMemberDto>(staff).Team!.Lead!.Name);
 
         var dto = new[] { staff }
             .AsQueryable()
@@ -344,8 +339,6 @@ public static class Usage { public static CategoryDto Map(Category s) => Mapper.
     {
         var report = new ChartReport { Widget = new ChartWidget { Datasource = new List<ChartPoint> { new() { X = 3 } } } };
 
-        // Mapper.Projection alone does not trigger generation yet; a Map call registers the pair.
-        Assert.Equal(3, Mapper.Map<ChartReport, ChartReportDto>(report).Widget!.Datasource!.Single().X);
 
         var dto = new[] { report }
             .AsQueryable()
@@ -398,45 +391,6 @@ public sealed class DestinationModel { public int Id { get; set; } }
 public static class Usage { public static DestinationModel Map(SourceModel s) { return Mapper.Map<SourceModel, DestinationModel>(s); } }
 ";
 
-    private sealed record GeneratorResult(
-        ImmutableArray<Diagnostic> GeneratorDiagnostics,
-        ImmutableArray<SyntaxTree> GeneratedTrees,
-        string GeneratedSource,
-        IReadOnlyList<Diagnostic> OutputErrors);
-
     private static GeneratorResult RunGenerator(string sourceCode, LanguageVersion languageVersion = LanguageVersion.Latest)
-    {
-        var parseOptions = new CSharpParseOptions(languageVersion);
-        var syntaxTree = CSharpSyntaxTree.ParseText(sourceCode, parseOptions);
-
-        var references = (((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES"))
-                ?.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) ?? Array.Empty<string>())
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
-            .Append(MetadataReference.CreateFromFile(typeof(Mapper).Assembly.Location))
-            .ToList();
-
-        var compilation = CSharpCompilation.Create(
-            assemblyName: "CriticalFixesRegressionTests",
-            syntaxTrees: new[] { syntaxTree },
-            references: references,
-            options: new CSharpCompilationOptions(
-                OutputKind.DynamicallyLinkedLibrary,
-                nullableContextOptions: languageVersion.MapSpecifiedToEffectiveVersion() >= LanguageVersion.CSharp8
-                    ? NullableContextOptions.Enable
-                    : NullableContextOptions.Disable));
-
-        GeneratorDriver driver = CSharpGeneratorDriver.Create(
-            new[] { new IndexedMapSourceGenerator().AsSourceGenerator() },
-            parseOptions: parseOptions);
-        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out _);
-
-        var runResult = driver.GetRunResult();
-        var generatedTrees = runResult.GeneratedTrees;
-        var generatedSource = string.Join("\n", generatedTrees.Select(t => t.ToString()));
-        var outputErrors = outputCompilation.GetDiagnostics()
-            .Where(d => d.Severity == DiagnosticSeverity.Error)
-            .ToList();
-
-        return new GeneratorResult(runResult.Diagnostics, generatedTrees, generatedSource, outputErrors);
-    }
+        => GeneratorHarness.Run(sourceCode, languageVersion);
 }
