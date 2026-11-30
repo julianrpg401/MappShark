@@ -18,9 +18,13 @@ updates:
     groups:
       test-dependencies:
         patterns: ['xunit*', 'Microsoft.NET.Test.Sdk', 'coverlet.*']
-      benchmark-dependencies:
-        patterns: ['BenchmarkDotNet', 'AutoMapper', 'Mapster', 'Riok.Mapperly']
+      # Benchmark packages (BenchmarkDotNet, Mapster, Riok.Mapperly) are intentionally not grouped:
+      # each gets its own PR so one breaking bump does not block the others.
     ignore:
+      # AutoMapper 15+ changed its license and its constructor API (the benchmarks fail with CS1729).
+      # Keep the benchmarks on the 14.x line or below.
+      - dependency-name: AutoMapper
+        versions: ['>= 15']
       # Pinned on purpose: the Roslyn version the generator compiles against is the minimum
       # compiler (SDK / Visual Studio) consumers need. Raise it deliberately, not via Dependabot.
       - dependency-name: Microsoft.CodeAnalysis.CSharp

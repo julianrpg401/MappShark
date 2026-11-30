@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Reflection;
 
 namespace MappShark.Internal;
 
@@ -20,14 +19,6 @@ internal static class ProfileMappingRegistry
 
     // Profile types already applied through Mapper.UseProfile<TProfile>().
     private static readonly ConcurrentDictionary<Type, bool> AppliedProfiles = new();
-
-    private static volatile int _version;
-
-    /// <summary>
-    /// Incremented on every <see cref="Register{TSource,TDest,TMember}"/> call.
-    /// Used by <see cref="ReflectionMapperFactory{TSource,TDestination}"/> to detect stale caches.
-    /// </summary>
-    internal static int Version => _version;
 
     /// <summary>
     /// Registers a ForMember override. Called by <see cref="MapConfiguration{TSource,TDestination}.ForMember{TMember}"/>.
@@ -62,8 +53,6 @@ internal static class ProfileMappingRegistry
 
             Overrides[key] = updated;
         }
-
-        System.Threading.Interlocked.Increment(ref _version);
     }
 
     /// <summary>

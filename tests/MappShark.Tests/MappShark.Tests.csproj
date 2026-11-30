@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <!-- net8.0 exercises the library's net8.0 build on its own runtime; net10.0 is the current LTS. -->
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
@@ -20,7 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\MappShark.csproj" />
+    <ProjectReference Include="..\..\src\MappShark\MappShark.csproj" />
     <ProjectReference Include="..\MappShark.Consumer.NetStandard\MappShark.Consumer.NetStandard.csproj" />
     <ProjectReference Include="..\..\src\MappShark.Generator\MappShark.Generator.csproj"
                       OutputItemType="Analyzer" />

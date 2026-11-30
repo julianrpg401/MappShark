@@ -42,6 +42,7 @@ public static class MapperRegistry
         Projections[new TypePairKey(typeof(TSource), typeof(TDest))] = projection;
     }
 
+    /// <summary>Looks up the generated mapper for <typeparamref name="TSource"/> to <typeparamref name="TDest"/>.</summary>
     public static bool TryGetMapper<TSource, TDest>(out Func<TSource, TDest> mapper)
     {
         if (TypedMappers.TryGetValue(new TypePairKey(typeof(TSource), typeof(TDest)), out var obj)
@@ -55,9 +56,11 @@ public static class MapperRegistry
         return false;
     }
 
+    /// <summary>Looks up the untyped (object to object) wrapper of a generated mapper, used for nested-object mapping.</summary>
     public static bool TryGetUntypedMapper(Type source, Type dest, out Func<object, object>? mapper)
         => UntypedMappers.TryGetValue(new TypePairKey(source, dest), out mapper);
 
+    /// <summary>Looks up the generated projection expression for <typeparamref name="TSource"/> to <typeparamref name="TDest"/>.</summary>
     public static bool TryGetProjection<TSource, TDest>(out Expression<Func<TSource, TDest>>? projection)
     {
         if (Projections.TryGetValue(new TypePairKey(typeof(TSource), typeof(TDest)), out var obj)
