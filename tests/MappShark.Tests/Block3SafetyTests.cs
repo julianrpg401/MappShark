@@ -279,6 +279,75 @@ public sealed class P : MappSharkProfile
         Assert.Throws<InvalidOperationException>(() => Mapper.Map<PrivateNode, PrivateNodeDto>(node));
     }
 
+    // ── Profile registry (reflection fallback ForMember) ─────────────────────────────────────
+
+    private static int _resolverCalls;
+
+    private sealed class ProfiledSource
+    {
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class ProfiledDestination
+    {
+        public string Display { get; set; } = string.Empty;
+    }
+
+    // Private types: the generator skips them, so ForMember runs through ProfileMappingRegistry.
+    private sealed class CountingProfile : MappSharkProfile
+    {
+        public CountingProfile()
+        {
+            CreateMap<ProfiledSource, ProfiledDestination>()
+                .ForMember(d => d.Display, s => Resolve(s.Name));
+        }
+
+        private static string Resolve(string name)
+        {
+            System.Threading.Interlocked.Increment(ref _resolverCalls);
+            return name.ToUpperInvariant();
+        }
+    }
+
+    [Fact]
+    public void Profiles_RegisteredRepeatedly_DoNotDuplicateForMemberOverrides()
+    {
+        Mapper.UseProfile<CountingProfile>();
+        Mapper.UseProfile<CountingProfile>();
+        _ = new CountingProfile(); // e.g. a DI container creating the profile again
+        _ = new CountingProfile();
+
+        _resolverCalls = 0;
+        var dto = Mapper.Map<ProfiledSource, ProfiledDestination>(new ProfiledSource { Name = "ana" });
+
+        Assert.Equal("ANA", dto.Display);
+        Assert.Equal(1, _resolverCalls); // previously one call per registration
+    }
+
+    [Fact]
+    public void Profiles_RegisteredWhileMapping_AreThreadSafe()
+    {
+        Mapper.UseProfile<CountingProfile>();
+
+        var exceptions = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        System.Threading.Tasks.Parallel.For(0, 2000, i =>
+        {
+            try
+            {
+                if (i % 2 == 0)
+                    _ = new CountingProfile();
+                else
+                    Assert.Equal("BO", Mapper.Map<ProfiledSource, ProfiledDestination>(new ProfiledSource { Name = "bo" }).Display);
+            }
+            catch (Exception ex)
+            {
+                exceptions.Enqueue(ex);
+            }
+        });
+
+        Assert.Empty(exceptions);
+    }
+
     [Fact]
     public void DepthGuard_IsOnlyEmittedForRecursivePairs()
     {

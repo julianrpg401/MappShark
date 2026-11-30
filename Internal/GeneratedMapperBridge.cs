@@ -10,6 +10,7 @@ namespace MappShark.Internal;
 /// Generated code calls <see cref="Register{TSource,TDest}"/> at module load time so that
 /// <see cref="Mapper"/> can dispatch to the generated delegates without any reflection.
 /// </summary>
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
 public static class MapperRegistry
 {
     // Typed mappers: stored as boxed Func<TSource, TDest>; retrieved and cast on lookup.

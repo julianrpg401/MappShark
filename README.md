@@ -63,7 +63,8 @@ The table below scores MappShark against the most popular .NET object-mapping li
 15. [Build-Time Diagnostics](#build-time-diagnostics)
 16. [API Reference](#api-reference)
 17. [Targets & Compatibility](#targets--compatibility)
-18. [Contributing & Releases](#contributing--releases)
+18. [Security Considerations](#security-considerations)
+19. [Contributing & Releases](#contributing--releases)
 
 ---
 
@@ -804,6 +805,16 @@ MappShark surfaces configuration problems as **compiler errors or warnings** —
 | .NET 9+ | ✅ |
 | Native AOT | ✅ |
 | Blazor / MAUI | ✅ |
+
+---
+
+## Security Considerations
+
+- **Over-posting / mass assignment.** Name-based mapping copies every public property whose name and type match. When you map client input (request DTOs, form models) onto entities, mark the members clients must never set — roles, flags, ownership, keys, audit fields — with [`[MapIgnore]`](#4-ignoring-properties-mapignore), or use a dedicated input model that does not contain them. The same attribute keeps sensitive members (`PasswordHash`, tokens) out of response DTOs.
+- **Cyclic object graphs.** MappShark does not track references. A cycle is stopped by [`Mapper.MaxDepth`](#recursive-types-and-cyclic-graphs) with an `InvalidOperationException` instead of crashing the process, but the right fix is to exclude the back-reference from the mapping.
+- **Converters are shared.** A `[MapConverter]` type is instantiated once per closed generic pair and reused by every thread. Keep converters stateless (or thread-safe) and never store per-request data in them.
+- **ForMember resolvers** are compiled into your assembly by the generator; they cannot capture state (see `MSP020`). For the reflection fallback, `Mapper.UseProfile<T>()` is idempotent and re-registering a profile replaces its overrides, so it is safe to call from code that runs more than once.
+- **Reflection fallback.** Pairs that are not generated use reflection, which is slower and not trimming/AOT-safe. Enable [Strict Generated Mode](#strict-generated-mode) to make any fallback an error.
 
 ---
 

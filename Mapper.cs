@@ -124,12 +124,19 @@ public static class Mapper
     /// and this method is not required for the generated mapping path. It is only needed to activate the
     /// reflection-based fallback path (e.g. in test projects that reference the library without the generator,
     /// or for mapping pairs not yet covered by the generator).
+    /// <para>Calling it more than once for the same profile has no effect.</para>
     /// </remarks>
     /// <typeparam name="TProfile">A concrete <see cref="MappSharkProfile"/> subclass with a public parameterless constructor.</typeparam>
     public static void UseProfile<TProfile>() where TProfile : MappSharkProfile, new()
     {
+        // Idempotent: repeated calls (e.g. from a constructor that runs per request) do nothing.
+        if (Internal.ProfileMappingRegistry.IsProfileApplied(typeof(TProfile)))
+            return;
+
         // Constructing the profile executes CreateMap / ForMember calls, which register
-        // delegates in ProfileMappingRegistry via MapConfiguration.ForMember.
+        // delegates in ProfileMappingRegistry via MapConfiguration.ForMember. Registration is keyed by
+        // destination property, so a concurrent duplicate construction cannot create duplicates either.
         _ = new TProfile();
+        Internal.ProfileMappingRegistry.MarkProfileApplied(typeof(TProfile));
     }
 }
